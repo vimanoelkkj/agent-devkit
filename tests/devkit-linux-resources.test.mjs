@@ -403,6 +403,36 @@ for (const producer of ['Node', 'PowerShell']) {
   });
 }
 
+for (const engine of ['Node', 'PowerShell']) {
+  test(`${engine} sync keeps generatedAt and the lock byte-identical unless managed state changes`, t => {
+    const f = fixture(t);
+    const check = spawnSync('pwsh', ['-NoLogo', '-NoProfile', '-Command', '$PSVersionTable.PSVersion.ToString()'], { encoding: 'utf8' });
+    if (engine === 'PowerShell' && check.error?.code === 'ENOENT') { t.skip('PowerShell not installed'); return; }
+    const script = path.join(f.root, 'idempotent.ps1');
+    put(script, `param([string]$Module,[string]$DevKit,[string]$Project)\n$ErrorActionPreference='Stop'\nImport-Module $Module -Force -DisableNameChecking\n$null=Invoke-DevKitSync -ProjectDir $Project -DevKitRoot $DevKit -NoGitExclude\n`);
+    const run = () => {
+      if (engine === 'Node') return sync(f.options);
+      const r = spawnSync('pwsh', ['-NoLogo', '-NoProfile', '-File', script, '-Module', path.join(repository, 'src/DevKit.Engine.psm1'),
+        '-DevKit', f.devkitRoot, '-Project', f.projectDir], { encoding: 'utf8' });
+      assert.equal(r.status, 0, r.error?.message ?? r.stderr + r.stdout);
+    };
+    const stamp = /("generatedAt":\s*)"[^"]*"/;
+    run();
+    // Age the timestamp so any rewrite is observable without waiting for the clock.
+    const old = '2020-01-01T00:00:00.000Z';
+    fs.writeFileSync(f.lock, fs.readFileSync(f.lock, 'utf8').replace(stamp, `$1"${old}"`));
+    const before = fs.readFileSync(f.lock);
+    run();
+    assert.deepEqual(fs.readFileSync(f.lock), before);
+    // A real change to the managed state still refreshes generatedAt.
+    fs.appendFileSync(path.join(f.devkitRoot, 'core/skills/sample/SKILL.md'), '\nupdate');
+    run();
+    const after = fs.readFileSync(f.lock, 'utf8');
+    assert.notEqual(after.match(stamp)[0], `"generatedAt": "${old}"`);
+    assert.doesNotMatch(after, new RegExp(old));
+  });
+}
+
 test('AI_RULES.md is a supported instruction alongside AGENTS.md and CLAUDE.md', t => {
   const f = fixture(t);
   put(path.join(f.devkitRoot, 'profiles/alpha/instructions/AI_RULES.md'), '# AI Rules\n');

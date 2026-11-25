@@ -1593,6 +1593,28 @@ function Get-DevKitLock {
     return $null
 }
 
+function ConvertTo-DevKitCanonicalJson {
+    [CmdletBinding()]
+    param([AllowNull()][object]$Value)
+
+    function ConvertTo-Sorted([object]$v) {
+        if ($null -eq $v) { return $null }
+        if ($v -is [System.Management.Automation.PSCustomObject]) {
+            $names = [string[]]@($v.PSObject.Properties.Name)
+            [array]::Sort($names, [System.StringComparer]::Ordinal)
+            $sorted = [ordered]@{}
+            foreach ($name in $names) { $sorted[$name] = ConvertTo-Sorted $v.$name }
+            return $sorted
+        }
+        if ($v -is [System.Collections.IEnumerable] -and $v -isnot [string]) {
+            return , @(foreach ($item in $v) { ConvertTo-Sorted $item })
+        }
+        return $v
+    }
+
+    return (ConvertTo-Sorted $Value) | ConvertTo-Json -Depth 100 -Compress
+}
+
 function Save-DevKitLock {
     [CmdletBinding()]
     param(
@@ -1648,6 +1670,19 @@ function Save-DevKitLock {
     }
 
     $json = (($LockObject | ConvertTo-Json -Depth 100) -replace "\r\n", "`n") + "`n"
+    # generatedAt only changes with a real change in managed state: a lock with the same
+    # content (ignoring generatedAt and key order) is left untouched, byte for byte.
+    if (Test-Path -Path $lockPath -PathType Leaf) {
+        $previous = [System.IO.File]::ReadAllText($lockPath, [System.Text.Encoding]::UTF8)
+        try {
+            $oldLock = $previous | ConvertFrom-Json
+            $newLock = $json | ConvertFrom-Json
+            foreach ($l in @($oldLock, $newLock)) { $l.PSObject.Properties.Remove("generatedAt") }
+            $oldCanonical = ConvertTo-DevKitCanonicalJson -Value $oldLock
+            if ($oldCanonical -ceq (ConvertTo-DevKitCanonicalJson -Value $newLock)) { return }
+        }
+        catch { }  # unreadable previous lock: fall through and rewrite it
+    }
     [System.IO.File]::WriteAllText($lockPath, $json, [System.Text.UTF8Encoding]::new($false))
 }
 
