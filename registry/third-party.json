@@ -62,6 +62,37 @@
         ".py",
         ".rb"
       ]
+    },
+    "graphify": {
+      "description": "Transforms codebases and docs into queryable knowledge graphs with AST parsing and community detection",
+      "type": "github",
+      "repo": "Graphify-Labs/graphify",
+      "ref": "91f4d120b630ee35c79bf3c75ccd186870a808f9",
+      "subpath": "skills/graphify",
+      "license": "MIT",
+      "policy": "data-only",
+      "allowedExtensions": [
+        ".md",
+        ".txt",
+        ".json",
+        ".yaml",
+        ".yml"
+      ],
+      "disallowedExtensions": [
+        ".exe",
+        ".bat",
+        ".cmd",
+        ".ps1",
+        ".sh",
+        ".js",
+        ".mjs",
+        ".cjs",
+        ".dll",
+        ".so",
+        ".dylib",
+        ".py",
+        ".rb"
+      ]
     }
   }
 }

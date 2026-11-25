@@ -12,7 +12,8 @@
     "targeted-validation"
   ],
   "thirdPartySkills": [
-    "frontend-design"
+    "frontend-design",
+    "graphify"
   ],
   "hooks": [
     "guard-applied-migrations.mjs",
