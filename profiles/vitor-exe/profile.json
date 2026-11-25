@@ -1,0 +1,38 @@
+{
+  "name": "vitor-exe",
+  "version": "1.0.0",
+  "description": "VITOR.EXE scoped instructions and immutable common Skill snapshots; preserve existing specialized Skills.",
+  "skills": [
+    "efficient-coding-workflow",
+    "minimal-diff",
+    "targeted-repo-search",
+    "targeted-validation"
+  ],
+  "thirdPartySkills": [],
+  "hooks": [],
+  "instructions": [
+    "AGENTS.md",
+    "AI_RULES.md",
+    "CLAUDE.md"
+  ],
+  "rules": [],
+  "agents": [],
+  "configs": [],
+  "overlays": [],
+  "targets": {
+    "skills": [
+      ".agents/skills",
+      ".claude/skills"
+    ]
+  },
+  "discovery": {
+    "githubRepository": "vimanoelkkj/vitor.exe",
+    "homeDirectories": [
+      "dev",
+      "Projetos"
+    ],
+    "markers": [
+      "package.json"
+    ]
+  }
+}

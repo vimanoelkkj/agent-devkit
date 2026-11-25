@@ -1,0 +1,13 @@
+{
+  "devkitSourceCommit": "94d6b857287bfdc1d8bec1f958fa6c61b585df46",
+  "vitorReferenceCommit": "8d7b10fe3d5dd3bfd924b6c21b3cd5176a32693a",
+  "files": {
+    "instructions/AI_RULES.md": "f462da82770e44ab40cc6f6bf5a02715b4bd8a677391ba95983c08434f8fda74",
+    "instructions/AGENTS.md": "fc8a0441c2b98a12ee3ad3b17c60b716d70eda90c8d87da6986564c06b2068a1",
+    "instructions/CLAUDE.md": "7daaf214aaa680e7f6591330f809db54339d30118c02368e452e6cc66e97c00b",
+    "skills/efficient-coding-workflow/SKILL.md": "31d1360726bc990c8461b331e2d766cbf296787112d0ad9174168387a39d36c0",
+    "skills/minimal-diff/SKILL.md": "898c74b0ef86769cc71d6d8f5ce229f60f3ed4e9541b5e2e551e511cd63caacb",
+    "skills/targeted-repo-search/SKILL.md": "3326841caeb943947cd242bdbfb87c44f821c96de07bb389fbf853e7f0f9359a",
+    "skills/targeted-validation/SKILL.md": "fc77023a015e43e14b14c7288bb2d7787811ee5079508f4c624108909d971187"
+  }
+}
