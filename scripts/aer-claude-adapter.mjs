@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Reversible install of the AER Claude Code mod. Copies files only: it never enables
-// the mod, edits settings or touches global installations. Activate separately with
-// `claude --plugin-dir <target>`. Uninstall removes only what the install recorded.
+// the mod, edits settings or touches global installations. Also writes the local marketplace
+// manifest (aer-local) beside it. Activate separately: `claude plugin marketplace add <parent> --scope project`
+// then `claude plugin install aer-claude@aer-local --scope project`. Uninstall removes only what the install recorded.
 import { createHash } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
@@ -17,6 +18,8 @@ const FILES = [
   ['src/aer-claude-core.mjs', 'hooks/lib/aer-claude-core.mjs'],
   ['src/effort-classifier.mjs', 'hooks/lib/effort-classifier.mjs'],
 ];
+// Marketplace manifest lives beside the plugin folder (its parent is the marketplace root).
+const MARKETPLACE = ['adapters/claude-code/aer/marketplace/.claude-plugin/marketplace.json', '.claude-plugin/marketplace.json'];
 const sha = file => createHash('sha256').update(readFileSync(file)).digest('hex');
 const rel = (base, file) => path.relative(base, file).split(path.sep).join('/');
 
@@ -35,15 +38,20 @@ export function install(target, { dryRun = false } = {}) {
     cpSync(from, to);
     hashes[rel(target, to)] = sha(to);
   }
-  writeFileSync(path.join(target, MARKER), JSON.stringify({ name: 'aer-claude', files: hashes }, null, 2));
-  return { target, files: Object.keys(hashes) };
+  const mkFrom = path.join(root, MARKETPLACE[0]);
+  const mkTo = path.join(path.dirname(target), MARKETPLACE[1]);
+  mkdirSync(path.dirname(mkTo), { recursive: true });
+  cpSync(mkFrom, mkTo);
+  const marketplace = { path: mkTo, sha256: sha(mkTo) };
+  writeFileSync(path.join(target, MARKER), JSON.stringify({ name: 'aer-claude', files: hashes, marketplace }, null, 2));
+  return { target, files: Object.keys(hashes), marketplace: marketplace.path };
 }
 
 export function uninstall(target, { force = false } = {}) {
   if (!existsSync(target)) return { target, removed: false, reason: 'absent' };
   const markerPath = path.join(target, MARKER);
   if (!existsSync(markerPath)) throw new Error('not-managed');
-  const { files } = JSON.parse(readFileSync(markerPath, 'utf8'));
+  const { files, marketplace } = JSON.parse(readFileSync(markerPath, 'utf8'));
   const present = [];
   const walk = dir => readdirSync(dir, { withFileTypes: true }).forEach(entry => {
     const full = path.join(dir, entry.name);
@@ -53,6 +61,8 @@ export function uninstall(target, { force = false } = {}) {
   const foreign = present.filter(file => file !== MARKER && (!files[file] || sha(path.join(target, file)) !== files[file]));
   if (foreign.length && !force) throw new Error(`modified-or-foreign-files: ${foreign.join(', ')}`);
   rmSync(target, { recursive: true, force: true });
+  // Remove the marketplace manifest only if it is still the one this install wrote.
+  if (marketplace && existsSync(marketplace.path) && sha(marketplace.path) === marketplace.sha256) rmSync(marketplace.path);
   return { target, removed: true };
 }
 

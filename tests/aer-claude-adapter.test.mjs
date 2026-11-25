@@ -89,11 +89,17 @@ test('install/uninstall are reversible, path-independent and refuse foreign data
   const text = readFileSync(path.join(dir, 'hooks/register.ts'), 'utf8') + readFileSync(path.join(dir, '.claude-plugin/plugin.json'), 'utf8');
   assert.ok(!/Users|zzzzz|C:\\/.test(text));
   assert.equal(status(dir).installed, true);
+  const mk = path.join(path.dirname(dir), '.claude-plugin/marketplace.json');
+  const manifest = JSON.parse(readFileSync(mk, 'utf8'));
+  assert.equal(manifest.name, 'aer-local');
+  assert.equal(manifest.plugins[0].name, 'aer-claude');
+  assert.equal(manifest.plugins[0].source, `./${path.basename(defaultTarget())}`); // resolves beside the default target
   writeFileSync(path.join(dir, 'mine.txt'), 'x');
   assert.throws(() => uninstall(dir), /modified-or-foreign/);
   assert.ok(existsSync(dir));
   assert.equal(uninstall(dir, { force: true }).removed, true);
   assert.equal(existsSync(dir), false);
+  assert.equal(existsSync(mk), false);
   assert.equal(uninstall(dir).reason, 'absent');
   const other = mkdtempSync(path.join(os.tmpdir(), 'aer-'));
   assert.throws(() => uninstall(other), /not-managed/);

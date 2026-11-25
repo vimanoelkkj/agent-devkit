@@ -1,0 +1,11 @@
+{
+  "name": "aer-local",
+  "owner": { "name": "agent-devkit" },
+  "plugins": [
+    {
+      "name": "aer-claude",
+      "source": "./aer-claude",
+      "description": "Adaptive Effort Router for Claude Code (off/shadow/enforce), local deterministic classifier."
+    }
+  ]
+}
