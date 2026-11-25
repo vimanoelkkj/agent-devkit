@@ -1,0 +1,10 @@
+{
+  "name": "aer-claude",
+  "version": "1.0.0",
+  "description": "Adaptive Effort Router for Claude Code: per-turn effort from a local deterministic classifier (off/shadow/enforce).",
+  "license": "MIT",
+  "userConfig": {
+    "mode": { "type": "string", "title": "Mode", "description": "off, shadow (default; log only) or enforce (rewrite effort per step)", "options": ["off", "shadow", "enforce"], "default": "shadow" },
+    "log": { "type": "boolean", "title": "Local log", "description": "Keep a bounded local log of decisions (levels and codes only, no prompt text)", "default": false }
+  }
+}

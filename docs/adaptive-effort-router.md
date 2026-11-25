@@ -66,3 +66,25 @@ AER.2: 64 tests passed with Node.js 24 using the command above. Coverage include
 Git, CSS, CMS, authentication, deploy, diagnosis, architecture, PT/EN negation,
 ambiguity, manual overrides, invalid input and CLI stdin/flags. No agent adapter,
 network request or inference is used by this classifier or its tests.
+
+## Claude Code adapter (AER.6)
+
+Official Mod (function hooks `turn.start`, `turn.step`, `turn.complete`), VS Code compatible; source in
+`adapters/claude-code/aer/`, pure logic in `src/aer-claude-core.mjs`, reusing `src/effort-classifier.mjs`.
+
+- Modes (`mode` option): `shadow` (default; classifies and optionally logs, changes nothing), `enforce`
+  (rewrites only the step's `effort`), `off`. Invalid values become `shadow`.
+- The decision is made once per main-loop prompt, held for the turn, dropped at `turn.complete`. Subagents,
+  models without effort and stale turns are untouched. High→Medium: each turn decides afresh, so a level left
+  by the host is corrected on the first step. A model that takes effort per request may incur a cache write
+  when the level changes; use `shadow` to measure first.
+- Manual override wins: a leading `effort=low|medium|high|xhigh|max` in the prompt, or a level pinned in
+  `CLAUDE_CODE_EFFORT_LEVEL` (then the adapter does not rewrite). The host still caps levels per model/org.
+- Any error falls back to the original request. `log: true` keeps a bounded (200) local record in the mod's
+  store: levels and codes only, never prompt text, reasons or credentials.
+- `node scripts/aer-claude-adapter.mjs install|uninstall|status [--target <dir>] [--dry-run] [--force]`
+  copies files only (default `$CLAUDE_CONFIG_DIR or ~/.claude` + `/agent-devkit/mods/aer-claude`), records
+  hashes, and uninstalls only unmodified managed files. It does not enable the mod; load it explicitly with
+  `claude --plugin-dir <target>`.
+- Tests: `node --test tests/aer-claude-adapter.test.mjs tests/aer-claude-hooks.test.mjs` (no real requests).
+  Applied effort in a live run is confirmed from `output_config.effort` in the session transcript.
