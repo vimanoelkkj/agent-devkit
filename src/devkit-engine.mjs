@@ -1,11 +1,24 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { isDeepStrictEqual } from 'node:util';
+import { resolvePolicy } from './devkit-policy.mjs';
 
 const LOCKFILE_SCHEMA_VERSION = '1.0.0';
 const LOCKFILE_PROFILE_SEMVER = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+const DEVKIT_GITHUB_REPOSITORY = 'vimanoelkkj/agent-devkit';
+const DEVKIT_REQUIRED_DIRS = ['bin', 'src', 'core', 'core/skills', 'core/policy', 'profiles', 'registry'];
+const DEVKIT_REQUIRED_FILES = [
+  'bin/agent-devkit.mjs',
+  'bin/agent-devkit.ps1',
+  'src/devkit-engine.mjs',
+  'src/DevKit.Engine.psm1',
+  'src/devkit-policy.mjs',
+  'core/policy/universal/policy.json',
+  'registry/third-party.json',
+];
 const sections = ['hooks', 'instructions', 'rules', 'agents', 'configs', 'overlays'];
 const fileSections = ['hooks', 'instructions'];
 const targetsAllowed = ['.agents/skills', '.claude/skills'];
@@ -139,6 +152,100 @@ export function samePath(a, b, platform = process.platform) {
     return path.win32.resolve(ra).toLowerCase() === path.win32.resolve(rb).toLowerCase();
   }
   return false;
+}
+
+function readGitIsolated(cwd, args) {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_')));
+  env.GIT_CONFIG_NOSYSTEM = '1';
+  env.GIT_CONFIG_GLOBAL = process.platform === 'win32' ? 'NUL' : '/dev/null';
+  return execFileSync('git', ['-C', cwd, '-c', 'core.hooksPath=/dev/null', ...args], {
+    encoding: 'utf8', env, stdio: ['ignore', 'pipe', 'pipe']
+  });
+}
+
+export function validateDevkitCheckout(root, { platform = process.platform } = {}) {
+  if (typeof root !== 'string' || !root.trim()) fail('Invalid DevKit root: path cannot be empty');
+  const resolved = safe(root, 'directory');
+  if (!stat(resolved)) {
+    let curr = resolved;
+    const tail = [];
+    while (curr !== path.dirname(curr) && !stat(curr)) {
+      tail.unshift(path.basename(curr));
+      curr = path.dirname(curr);
+    }
+    const display = stat(curr) ? path.join(nativeRealpath(curr), ...tail) : resolved;
+    fail(`DevKit checkout not found: ${display}`);
+  }
+  const canonical = nativeRealpath(resolved);
+  const dotGit = path.join(canonical, '.git');
+  const dotGitStat = stat(dotGit);
+  if (!dotGitStat) fail('DevKit checkout requires a Git repository');
+  safe(dotGit, dotGitStat.isDirectory() ? 'directory' : 'file');
+
+  let topRaw;
+  try {
+    topRaw = readGitIsolated(canonical, ['rev-parse', '--path-format=absolute', '--show-toplevel']).trim();
+  } catch {
+    fail('Invalid DevKit Git checkout identity');
+  }
+  const top = nativeRealpath(safe(topRaw, 'directory'));
+  if (!samePath(top, canonical, platform)) fail('DevKit path must be the Git checkout root');
+
+  let origin;
+  try {
+    origin = originRepository(canonical);
+  } catch {
+    fail(`DevKit origin must match ${DEVKIT_GITHUB_REPOSITORY}`);
+  }
+  if (origin !== DEVKIT_GITHUB_REPOSITORY) fail(`DevKit origin must match ${DEVKIT_GITHUB_REPOSITORY}`);
+
+  for (const dirRel of DEVKIT_REQUIRED_DIRS) {
+    const dir = inside(canonical, dirRel, 'directory');
+    if (!stat(dir)) fail(`Invalid DevKit checkout: missing directory ${dirRel}`);
+  }
+  for (const fileRel of DEVKIT_REQUIRED_FILES) {
+    const file = inside(canonical, fileRel, 'file');
+    if (!stat(file)) fail(`Invalid DevKit checkout: missing file ${fileRel}`);
+    read(file);
+  }
+  let registry;
+  try {
+    registry = readJson(inside(canonical, 'registry/third-party.json'));
+  } catch {
+    fail('Invalid DevKit registry: registry/third-party.json');
+  }
+  if (!registry || !object(registry.registry)) fail('Invalid DevKit registry: registry/third-party.json');
+  resolvePolicy(canonical, 'universal');
+  return canonical;
+}
+
+export function resolveDevkitRoot({ explicitRoot, env = process.env, homeDir, platform = process.platform } = {}) {
+  if (explicitRoot !== undefined) {
+    if (typeof explicitRoot !== 'string' || !explicitRoot.trim()) fail('Invalid explicit DevKit root: path cannot be empty');
+    return { devkitRoot: validateDevkitCheckout(explicitRoot, { platform }), source: 'explicit', repository: DEVKIT_GITHUB_REPOSITORY };
+  }
+  if (env && own(env, 'AGENT_DEVKIT_HOME') && env.AGENT_DEVKIT_HOME !== undefined) {
+    const envRoot = env.AGENT_DEVKIT_HOME;
+    if (typeof envRoot !== 'string' || !envRoot.trim()) fail('Invalid AGENT_DEVKIT_HOME: path cannot be empty');
+    return { devkitRoot: validateDevkitCheckout(envRoot, { platform }), source: 'env', repository: DEVKIT_GITHUB_REPOSITORY };
+  }
+  const resolvedHome = homeDir !== undefined ? homeDir : (env?.HOME || env?.USERPROFILE || os.homedir());
+  if (typeof resolvedHome !== 'string' || !resolvedHome.trim()) fail('HOME directory is unavailable for portable DevKit resolution');
+  const cleanHome = safe(resolvedHome, 'directory');
+  if (!stat(cleanHome)) fail('HOME directory does not exist for portable DevKit resolution');
+
+  const candidates = [
+    { rel: ['dev', 'agent-devkit'], source: 'home:dev' },
+    { rel: ['Projetos', 'agent-devkit'], source: 'home:Projetos' },
+  ];
+  for (const { rel, source } of candidates) {
+    const parent = path.join(cleanHome, rel[0]);
+    if (stat(parent)) safe(parent, 'directory');
+    const candidate = path.join(parent, rel[1]);
+    if (!stat(candidate)) continue;
+    return { devkitRoot: validateDevkitCheckout(candidate, { platform }), source, repository: DEVKIT_GITHUB_REPOSITORY };
+  }
+  fail('Agent DevKit checkout not found (checked AGENT_DEVKIT_HOME, $HOME/dev/agent-devkit, $HOME/Projetos/agent-devkit)');
 }
 
 export function getMachineIdentity({ platform = process.platform, winRegReader = null, linuxReader = null } = {}) {

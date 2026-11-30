@@ -17,6 +17,8 @@
     "tests/devkit-linux-resources.test.mjs": { "class": "integration" },
     "tests/devkit-checkout-state.test.mjs": { "class": "integration" },
     "tests/devkit-policy.test.mjs": { "class": "integration" },
+    "tests/devkit-root-resolution.test.mjs": { "class": "integration" },
+    "tests/devkit-root-parity.test.mjs": { "class": "environmental", "requires": ["pwsh"] },
     "tests/devkit-policy-parity.test.mjs": { "class": "environmental", "requires": ["pwsh"] },
     "tests/profile-version-lock.test.mjs": { "class": "integration" },
     "tests/profile-version-parity.test.mjs": { "class": "environmental", "requires": ["pwsh"] },

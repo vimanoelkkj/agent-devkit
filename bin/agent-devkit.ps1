@@ -2,7 +2,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Position = 0, Mandatory = $false)]
-    [ValidateSet("sync", "verify", "list", "skill", "profile", "policy")]
+    [ValidateSet("sync", "verify", "list", "skill", "profile", "policy", "devkit")]
     [string]$Command = "verify",
 
     [Parameter(Position = 1, Mandatory = $false)]
@@ -27,6 +27,11 @@ param(
     [string]$StateDir = $null,
 
     [Parameter(Mandatory = $false)]
+    [AllowNull()]
+    [AllowEmptyString()]
+    [string]$DevKitRoot = $null,
+
+    [Parameter(Mandatory = $false)]
     [switch]$DryRun,
 
     [Parameter(Mandatory = $false)]
@@ -49,10 +54,32 @@ param(
 $ErrorActionPreference = "Stop"
 
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-$devKitRoot = Split-Path -Parent $scriptDir
+$scriptRoot = Split-Path -Parent $scriptDir
 
-$modulePath = Join-Path $devKitRoot "src\DevKit.Engine.psm1"
+$modulePath = Join-Path $scriptRoot "src\DevKit.Engine.psm1"
 Import-Module $modulePath -Force -DisableNameChecking
+
+$hasExplicitRoot = $PSBoundParameters.ContainsKey("DevKitRoot")
+$hasEnvRoot = [System.Environment]::GetEnvironmentVariables().Contains("AGENT_DEVKIT_HOME")
+
+if ($Command -eq "devkit") {
+    # Machine-readable output: JSON on stdout only, no banner.
+    if ($Subcommand -ne "resolve") {
+        throw "Usage: agent-devkit.ps1 devkit resolve [-DevKitRoot <path>]"
+    }
+    $resolved = if ($hasExplicitRoot) { Resolve-DevKitRoot -ExplicitRoot $DevKitRoot } else { Resolve-DevKitRoot }
+    [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+    $resolved | ConvertTo-Json -Depth 3
+    exit 0
+}
+
+$devKitRoot = if ($hasExplicitRoot) {
+    (Resolve-DevKitRoot -ExplicitRoot $DevKitRoot).devkitRoot
+} elseif ($hasEnvRoot) {
+    (Resolve-DevKitRoot).devkitRoot
+} else {
+    $scriptRoot
+}
 
 if ($AutoDiscover) {
     if ($Command -notin @("sync", "verify")) {
