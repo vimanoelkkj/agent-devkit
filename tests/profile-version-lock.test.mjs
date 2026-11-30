@@ -60,3 +60,28 @@ test('a version bump alone changes nothing and the lock bytes are preserved', t 
   assert.equal(sync(f.options).written, 0);
   assert.deepEqual(fs.readFileSync(lockFile), before);
 });
+
+test('existing locks with a semver profile token remain backwards-compatible and incompatible locks fail', t => {
+  const f = fixture(t);
+  f.profile('2.0.0');
+  f.instruction('v1\n');
+  sync(f.options);
+  const lockFile = path.join(f.options.devkitRoot, 'state/demo/agent-devkit.lock');
+  const lockObj = JSON.parse(fs.readFileSync(lockFile, 'utf8'));
+  const compatBytes = Buffer.from(`${JSON.stringify({ ...lockObj, profile: 'demo@2.0.0' }, null, 2)}\n`);
+  fs.writeFileSync(lockFile, compatBytes);
+  assert.equal(verify(f.options).verified, true);
+  assert.equal(sync(f.options).written, 0);
+  assert.deepEqual(fs.readFileSync(lockFile), compatBytes);
+
+  for (const bad of [
+    { ...lockObj, lockfileVersion: '2.0.0' },
+    { ...lockObj, profile: 'other@1.0.0' },
+    { ...lockObj, profile: 'demo@v1' },
+    { ...lockObj, profile: 'demo' },
+  ]) {
+    fs.writeFileSync(lockFile, JSON.stringify(bad));
+    assert.throws(() => verify(f.options), /Incompatible lockfile/);
+    assert.throws(() => sync(f.options), /Incompatible lockfile/);
+  }
+});

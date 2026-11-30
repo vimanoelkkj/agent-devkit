@@ -4,6 +4,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { isDeepStrictEqual } from 'node:util';
 
+const LOCKFILE_SCHEMA_VERSION = '1.0.0';
+const LOCKFILE_PROFILE_SEMVER = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 const sections = ['hooks', 'instructions', 'rules', 'agents', 'configs', 'overlays'];
 const fileSections = ['hooks', 'instructions'];
 const targetsAllowed = ['.agents/skills', '.claude/skills'];
@@ -11,6 +13,10 @@ const own = (o, k) => Object.hasOwn(o, k);
 const hash = data => createHash('sha256').update(data).digest('hex');
 const json = value => Buffer.from(`${JSON.stringify(value, null, 2)}\n`);
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+function isCompatibleLockProfile(lockProfile, profileName) {
+  if (typeof lockProfile !== 'string' || !lockProfile.startsWith(`${profileName}@`)) return false;
+  return LOCKFILE_PROFILE_SEMVER.test(lockProfile.slice(profileName.length + 1));
+}
 function fail(message) { throw new Error(message); }
 function name(value) {
   if (typeof value !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(value)) fail(`Unsafe name: ${value}`);
@@ -277,7 +283,7 @@ export function plan({ devkitRoot, projectDir, profile: selectedProfile, manifes
     fail('Checkout state binding mismatch (foreign, missing or incompatible ownership)');
   }
   if (lock) {
-    if (lock.lockfileVersion !== '1.0.0' || lock.profile !== `${profileName}@1.0.0` || !object(lock.skills)) fail('Incompatible lockfile');
+    if (lock.lockfileVersion !== LOCKFILE_SCHEMA_VERSION || !isCompatibleLockProfile(lock.profile, profileName) || !object(lock.skills)) fail('Incompatible lockfile');
     for (const key of sections) {
       if (own(lock, key) && !object(lock[key])) fail(`Incompatible lockfile section: ${key}`);
       if (!fileSections.includes(key) && Object.keys(lock[key] ?? {}).length) fail(`Unsupported locked resource: ${key}`);
@@ -370,14 +376,15 @@ export function plan({ devkitRoot, projectDir, profile: selectedProfile, manifes
       if (!expected.has(full)) state.push({ target: full, status: 'untracked' });
     }
   }
-  const newLock = { ...lock, lockfileVersion: '1.0.0', generatedAt: lock?.generatedAt ?? new Date().toISOString(),
-    ...(binding ? { checkoutState: binding } : {}), profile: `${profileName}@1.0.0`, skills, ...Object.fromEntries(sections.map(k => [k, {}])), ...resourceLocks };
+  const profileToken = `${profileName}@${LOCKFILE_SCHEMA_VERSION}`;
+  const newLock = { ...lock, lockfileVersion: LOCKFILE_SCHEMA_VERSION, generatedAt: lock?.generatedAt ?? new Date().toISOString(),
+    ...(binding ? { checkoutState: binding } : {}), profile: profileToken, skills, ...Object.fromEntries(sections.map(k => [k, {}])), ...resourceLocks };
   // Retain compatible metadata/provenance; fail above for unsupported resource types.
   if (lock) {
     for (const [skill, entry] of Object.entries(skills)) newLock.skills[skill] = { ...lock.skills[skill], ...entry };
   }
   let lockBytes = json(newLock);
-  const normalizedLock = lock && { ...lock, ...Object.fromEntries(sections.map(k => [k, lock[k] ?? {}])) };
+  const normalizedLock = lock && { ...lock, profile: profileToken, ...Object.fromEntries(sections.map(k => [k, lock[k] ?? {}])) };
   if (lock && isDeepStrictEqual(JSON.parse(JSON.stringify(newLock)), normalizedLock)) lockBytes = oldLockBytes;
   else if (lock) { newLock.generatedAt = new Date().toISOString(); lockBytes = json(newLock); }
   return { projectDir, devkitRoot, lockPath, oldLockBytes, lockBytes, state, checkout };

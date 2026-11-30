@@ -1557,6 +1557,16 @@ function Get-DevKitLock {
         $content = [System.IO.File]::ReadAllText($lockPath, [System.Text.Encoding]::UTF8)
         $lock = $content | ConvertFrom-Json
 
+        if ($null -eq $lock -or $lock.lockfileVersion -cne "1.0.0" -or $null -eq $lock.skills) {
+            throw "Incompatible lockfile"
+        }
+        if (-not [string]::IsNullOrWhiteSpace($ProfileName)) {
+            $escapedProfile = [regex]::Escape($ProfileName)
+            if ([string]$lock.profile -cnotmatch "^$escapedProfile@(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$") {
+                throw "Incompatible lockfile"
+            }
+        }
+
         if ($StateScope -eq "checkout") {
             $checkout = Get-DevKitCheckoutIdentity -ProjectDir $ProjectDir
             if ($null -eq $lock -or $null -eq $lock.checkoutState) {
@@ -1677,6 +1687,12 @@ function Save-DevKitLock {
         try {
             $oldLock = $previous | ConvertFrom-Json
             $newLock = $json | ConvertFrom-Json
+            if (-not [string]::IsNullOrWhiteSpace($ProfileName) -and $newLock.profile -ceq "$ProfileName@1.0.0") {
+                $escapedProfile = [regex]::Escape($ProfileName)
+                if ([string]$oldLock.profile -cmatch "^$escapedProfile@(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$") {
+                    $oldLock.profile = $newLock.profile
+                }
+            }
             foreach ($l in @($oldLock, $newLock)) { $l.PSObject.Properties.Remove("generatedAt") }
             $oldCanonical = ConvertTo-DevKitCanonicalJson -Value $oldLock
             if ($oldCanonical -ceq (ConvertTo-DevKitCanonicalJson -Value $newLock)) { return }
