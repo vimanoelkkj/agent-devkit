@@ -2846,7 +2846,84 @@ function Invoke-DevKitVerify {
     }
 }
 
+# Mirror of src/devkit-policy.mjs (same contract, same results; see docs/universal-policy.md).
+# Resolves devkit:policy/<id>[@<semver>] under core/policy/<id>/. pending-owner is a valid,
+# explicit "unavailable" result, never an error and never a substitute policy.
+function Assert-DevKitPolicyEntry {
+    param([string]$Path, [string]$Kind)
+    if (-not (Test-Path -LiteralPath $Path)) { throw "Policy file not found: $(Split-Path -Leaf $Path)" }
+    $item = Get-Item -LiteralPath $Path -Force
+    if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { throw "Symlink not allowed in policy: $(Split-Path -Leaf $Path)" }
+    if ($Kind -eq 'directory' -and -not $item.PSIsContainer) { throw "Unexpected policy entry type: $(Split-Path -Leaf $Path)" }
+    if ($Kind -eq 'file' -and $item.PSIsContainer) { throw "Unexpected policy entry type: $(Split-Path -Leaf $Path)" }
+}
+
+function Resolve-DevKitPolicy {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string]$Ref,
+        [Parameter(Mandatory = $true)][string]$DevKitRoot,
+        [switch]$IncludeContent
+    )
+    $semver = '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$'
+    $id = $null
+    $requested = $null
+    if ($Ref -cmatch '^[a-z][a-z0-9-]{0,63}$') { $id = $Ref }
+    elseif ($Ref -cmatch '^devkit:policy/([a-z][a-z0-9-]{0,63})(?:@(\d+\.\d+\.\d+))?$') {
+        $id = $Matches[1]
+        if ($Matches.ContainsKey(2)) { $requested = $Matches[2] }
+    }
+    else { throw "Invalid policy reference: $Ref" }
+    if ($null -ne $requested -and $requested -notmatch $semver) { throw "Invalid policy version: $requested" }
+
+    $dir = Join-Path (Join-Path (Join-Path $DevKitRoot 'core') 'policy') $id
+    Assert-DevKitPolicyEntry -Path $dir -Kind 'directory'
+    $definitionFile = Join-Path $dir 'policy.json'
+    Assert-DevKitPolicyEntry -Path $definitionFile -Kind 'file'
+    try { $definition = [System.IO.File]::ReadAllText($definitionFile, [System.Text.Encoding]::UTF8) | ConvertFrom-Json }
+    catch { throw "Invalid policy.json for $id" }
+    if ($null -eq $definition -or $definition -isnot [System.Management.Automation.PSCustomObject]) { throw "Invalid policy.json for $id" }
+
+    $expectedKeys = @('file', 'id', 'note', 'schema', 'sha256', 'status', 'version')
+    $actualKeys = [string[]]@($definition.PSObject.Properties.Name)
+    [System.Array]::Sort($actualKeys, [System.StringComparer]::Ordinal)
+    if (($actualKeys -join ',') -ne ($expectedKeys -join ',')) { throw "policy.json for $id must have exactly: $($expectedKeys -join ', ')" }
+    if ($definition.schema -ne 1) { throw "Unsupported policy schema for $id" }
+    if ($definition.id -cne $id) { throw "policy.json id mismatch for $id" }
+    if ($definition.note -isnot [string]) { throw "policy.json note must be a string for $id" }
+
+    if ($definition.status -ceq 'pending-owner') {
+        if ($null -ne $definition.version -or $null -ne $definition.file -or $null -ne $definition.sha256) {
+            throw "pending-owner policy $id must not declare version, file or sha256"
+        }
+        return [ordered]@{
+            ref = "devkit:policy/$id"; id = $id; status = 'pending-owner'; available = $false
+            version = $null; sha256 = $null
+            reason = 'Policy content is not available: pending-owner. Do not substitute another policy.'
+        }
+    }
+    if ($definition.status -cne 'ratified') { throw "Unsupported policy status for $id" }
+    if ($definition.version -isnot [string] -or $definition.version -notmatch $semver) { throw "ratified policy $id needs a semver version" }
+    if ($definition.file -cne 'POLICY.md') { throw "ratified policy $id must use POLICY.md" }
+    if ($definition.sha256 -isnot [string] -or $definition.sha256 -cnotmatch '^[a-f0-9]{64}$') { throw "ratified policy $id needs a SHA-256" }
+    if ($null -ne $requested -and $requested -ne $definition.version) { throw "Policy $id is at version $($definition.version), not $requested" }
+
+    $file = Join-Path $dir 'POLICY.md'
+    Assert-DevKitPolicyEntry -Path $file -Kind 'file'
+    $bytes = [System.IO.File]::ReadAllBytes($file)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { $digest = (($sha.ComputeHash($bytes) | ForEach-Object { $_.ToString('x2') }) -join '') } finally { $sha.Dispose() }
+    if ($digest -ne $definition.sha256) { throw "Policy integrity check failed for $id" }
+    $result = [ordered]@{
+        ref = "devkit:policy/$id@$($definition.version)"; id = $id; status = 'ratified'; available = $true
+        version = $definition.version; sha256 = $definition.sha256
+    }
+    if ($IncludeContent) { $result['content'] = [System.Text.Encoding]::UTF8.GetString($bytes) }
+    return $result
+}
+
 Export-ModuleMember -Function `
+    Resolve-DevKitPolicy, `
     Get-DevKitSha256, `
     Test-DevKitSamePath, `
     Get-DevKitOriginRepository, `

@@ -2,7 +2,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Position = 0, Mandatory = $false)]
-    [ValidateSet("sync", "verify", "list", "skill", "profile")]
+    [ValidateSet("sync", "verify", "list", "skill", "profile", "policy")]
     [string]$Command = "verify",
 
     [Parameter(Position = 1, Mandatory = $false)]
@@ -28,6 +28,9 @@ param(
 
     [Parameter(Mandatory = $false)]
     [switch]$DryRun,
+
+    [Parameter(Mandatory = $false)]
+    [switch]$IncludeContent,
 
     [Parameter(Mandatory = $false)]
     [switch]$NoGitExclude,
@@ -95,6 +98,17 @@ if (-not [string]::IsNullOrWhiteSpace($ManifestFile)) {
     } else {
         throw "Specified manifest file not found: $ManifestFile"
     }
+}
+
+if ($Command -eq "policy") {
+    # Machine-readable output: JSON on stdout only, no banner.
+    if ($Subcommand -ne "resolve" -or [string]::IsNullOrWhiteSpace($Target1)) {
+        throw "Usage: agent-devkit.ps1 policy resolve <id|devkit:policy/id[@version]> [-IncludeContent]"
+    }
+    $policy = Resolve-DevKitPolicy -Ref $Target1 -DevKitRoot $devKitRoot -IncludeContent:$IncludeContent
+    $policy | ConvertTo-Json -Depth 3
+    # Exit 3: valid contract but the policy text is unavailable (pending-owner).
+    if ($policy.available) { exit 0 } else { exit 3 }
 }
 
 Write-Host "agent-devkit v1.0.0" -ForegroundColor Cyan
