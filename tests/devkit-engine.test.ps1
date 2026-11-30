@@ -389,12 +389,22 @@ $catalog = Get-DevKitSkillCatalog -DevKitRoot $devKitRoot
 Assert-True ($catalog.Count -ge 8) "Catalog contains all core, profile, and third-party skills"
 
 # Check core skill
-$coreItem = $catalog | Where-Object { $_.Name -eq "targeted-repo-search" }
+$coreItem = $catalog | Where-Object { $_.Name -eq "targeted-repo-search" -and $_.Category -eq "core" }
 Assert-True ($null -ne $coreItem) "Finds targeted-repo-search in catalog"
+Assert-Equal @($coreItem).Count 1 "Resolves unique core targeted-repo-search entry"
 Assert-Equal $coreItem.Category "core" "Core skill has category 'core'"
 Assert-Equal $coreItem.Ownership "core" "Core skill has ownership 'core'"
 Assert-Equal $coreItem.Policy "trusted-core" "Core skill has policy 'trusted-core'"
 Assert-Equal $coreItem.State "declared" "Core skill has state 'declared'"
+
+# Check pinned profile skill with same name (vitor-exe)
+$vitorPinned = $catalog | Where-Object { $_.Name -eq "targeted-repo-search" -and $_.Profile -eq "vitor-exe" }
+Assert-True ($null -ne $vitorPinned) "Finds vitor-exe pinned targeted-repo-search in catalog"
+Assert-Equal @($vitorPinned).Count 1 "Resolves unique vitor-exe targeted-repo-search entry"
+Assert-Equal $vitorPinned.Category "profile-specific" "Pinned profile skill has category 'profile-specific'"
+Assert-Equal $vitorPinned.Ownership "profile-specific" "Pinned profile skill has ownership 'profile-specific'"
+Assert-Equal $vitorPinned.Policy "profile-owned" "Pinned profile skill has policy 'profile-owned'"
+Assert-Equal $vitorPinned.State "declared" "Pinned profile skill has state 'declared'"
 
 # Check profile skill
 $profItem = $catalog | Where-Object { $_.Name -eq "rp-targeted-workflow" }
