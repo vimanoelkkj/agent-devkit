@@ -7,12 +7,14 @@ import { execFileSync } from 'node:child_process';
 import { checkoutIdentity, plan, sync, verify } from '../src/devkit-engine.mjs';
 
 const devkitRoot = path.resolve(import.meta.dirname, '..');
-const defaultChoppDir = process.env.TEST_OVERRIDE_CHOPP_DIR || '/home/zzzzz/dev/chopp-delivery';
+// Optional explicit checkout to compare against; otherwise a synthetic fixture is used.
+// No personal default path: tests must not read or depend on a real consumer checkout.
+const overrideChoppDir = process.env.TEST_OVERRIDE_CHOPP_DIR || null;
 
 let dynamicChoppDir = null;
 function getChoppDir() {
-  if (fs.existsSync(defaultChoppDir)) {
-    return defaultChoppDir;
+  if (overrideChoppDir && fs.existsSync(overrideChoppDir)) {
+    return overrideChoppDir;
   }
   if (!dynamicChoppDir) {
     dynamicChoppDir = fs.mkdtempSync(path.join(os.tmpdir(), 'chopp-delivery-ci-'));
