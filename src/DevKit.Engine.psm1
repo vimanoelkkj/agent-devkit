@@ -1557,6 +1557,16 @@ function Get-DevKitLock {
         $content = [System.IO.File]::ReadAllText($lockPath, [System.Text.Encoding]::UTF8)
         $lock = $content | ConvertFrom-Json
 
+        if ($null -eq $lock -or $lock.lockfileVersion -cne "1.0.0" -or $null -eq $lock.skills) {
+            throw "Incompatible lockfile"
+        }
+        if (-not [string]::IsNullOrWhiteSpace($ProfileName)) {
+            $escapedProfile = [regex]::Escape($ProfileName)
+            if ([string]$lock.profile -cnotmatch "^$escapedProfile@(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$") {
+                throw "Incompatible lockfile"
+            }
+        }
+
         if ($StateScope -eq "checkout") {
             $checkout = Get-DevKitCheckoutIdentity -ProjectDir $ProjectDir
             if ($null -eq $lock -or $null -eq $lock.checkoutState) {
@@ -1677,6 +1687,12 @@ function Save-DevKitLock {
         try {
             $oldLock = $previous | ConvertFrom-Json
             $newLock = $json | ConvertFrom-Json
+            if (-not [string]::IsNullOrWhiteSpace($ProfileName) -and $newLock.profile -ceq "$ProfileName@1.0.0") {
+                $escapedProfile = [regex]::Escape($ProfileName)
+                if ([string]$oldLock.profile -cmatch "^$escapedProfile@(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$") {
+                    $oldLock.profile = $newLock.profile
+                }
+            }
             foreach ($l in @($oldLock, $newLock)) { $l.PSObject.Properties.Remove("generatedAt") }
             $oldCanonical = ConvertTo-DevKitCanonicalJson -Value $oldLock
             if ($oldCanonical -ceq (ConvertTo-DevKitCanonicalJson -Value $newLock)) { return }
@@ -2846,7 +2862,297 @@ function Invoke-DevKitVerify {
     }
 }
 
+# Mirror of src/devkit-policy.mjs (same contract, same results; see docs/universal-policy.md).
+# Resolves devkit:policy/<id>[@<semver>] under core/policy/<id>/. pending-owner is a valid,
+# explicit "unavailable" result, never an error and never a substitute policy.
+function Assert-DevKitPolicyEntry {
+    param([string]$Path, [string]$Kind)
+    if (-not (Test-Path -LiteralPath $Path)) { throw "Policy file not found: $(Split-Path -Leaf $Path)" }
+    $item = Get-Item -LiteralPath $Path -Force
+    if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { throw "Symlink not allowed in policy: $(Split-Path -Leaf $Path)" }
+    if ($Kind -eq 'directory' -and -not $item.PSIsContainer) { throw "Unexpected policy entry type: $(Split-Path -Leaf $Path)" }
+    if ($Kind -eq 'file' -and $item.PSIsContainer) { throw "Unexpected policy entry type: $(Split-Path -Leaf $Path)" }
+}
+
+function Resolve-DevKitPolicy {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string]$Ref,
+        [Parameter(Mandatory = $true)][string]$DevKitRoot,
+        [switch]$IncludeContent
+    )
+    $semver = '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$'
+    $id = $null
+    $requested = $null
+    if ($Ref -cmatch '^[a-z][a-z0-9-]{0,63}$') { $id = $Ref }
+    elseif ($Ref -cmatch '^devkit:policy/([a-z][a-z0-9-]{0,63})(?:@(\d+\.\d+\.\d+))?$') {
+        $id = $Matches[1]
+        if ($Matches.ContainsKey(2)) { $requested = $Matches[2] }
+    }
+    else { throw "Invalid policy reference: $Ref" }
+    if ($null -ne $requested -and $requested -notmatch $semver) { throw "Invalid policy version: $requested" }
+
+    $dir = Join-Path (Join-Path (Join-Path $DevKitRoot 'core') 'policy') $id
+    Assert-DevKitPolicyEntry -Path $dir -Kind 'directory'
+    $definitionFile = Join-Path $dir 'policy.json'
+    Assert-DevKitPolicyEntry -Path $definitionFile -Kind 'file'
+    try { $definition = [System.IO.File]::ReadAllText($definitionFile, [System.Text.Encoding]::UTF8) | ConvertFrom-Json }
+    catch { throw "Invalid policy.json for $id" }
+    if ($null -eq $definition -or $definition -isnot [System.Management.Automation.PSCustomObject]) { throw "Invalid policy.json for $id" }
+
+    $expectedKeys = @('file', 'id', 'note', 'schema', 'sha256', 'status', 'version')
+    $actualKeys = [string[]]@($definition.PSObject.Properties.Name)
+    [System.Array]::Sort($actualKeys, [System.StringComparer]::Ordinal)
+    if (($actualKeys -join ',') -ne ($expectedKeys -join ',')) { throw "policy.json for $id must have exactly: $($expectedKeys -join ', ')" }
+    if ($definition.schema -ne 1) { throw "Unsupported policy schema for $id" }
+    if ($definition.id -cne $id) { throw "policy.json id mismatch for $id" }
+    if ($definition.note -isnot [string]) { throw "policy.json note must be a string for $id" }
+
+    if ($definition.status -ceq 'pending-owner') {
+        if ($null -ne $definition.version -or $null -ne $definition.file -or $null -ne $definition.sha256) {
+            throw "pending-owner policy $id must not declare version, file or sha256"
+        }
+        return [ordered]@{
+            ref = "devkit:policy/$id"; id = $id; status = 'pending-owner'; available = $false
+            version = $null; sha256 = $null
+            reason = 'Policy content is not available: pending-owner. Do not substitute another policy.'
+        }
+    }
+    if ($definition.status -cne 'ratified') { throw "Unsupported policy status for $id" }
+    if ($definition.version -isnot [string] -or $definition.version -notmatch $semver) { throw "ratified policy $id needs a semver version" }
+    if ($definition.file -cne 'POLICY.md') { throw "ratified policy $id must use POLICY.md" }
+    if ($definition.sha256 -isnot [string] -or $definition.sha256 -cnotmatch '^[a-f0-9]{64}$') { throw "ratified policy $id needs a SHA-256" }
+    if ($null -ne $requested -and $requested -ne $definition.version) { throw "Policy $id is at version $($definition.version), not $requested" }
+
+    $file = Join-Path $dir 'POLICY.md'
+    Assert-DevKitPolicyEntry -Path $file -Kind 'file'
+    $bytes = [System.IO.File]::ReadAllBytes($file)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { $digest = (($sha.ComputeHash($bytes) | ForEach-Object { $_.ToString('x2') }) -join '') } finally { $sha.Dispose() }
+    if ($digest -ne $definition.sha256) { throw "Policy integrity check failed for $id" }
+    $result = [ordered]@{
+        ref = "devkit:policy/$id@$($definition.version)"; id = $id; status = 'ratified'; available = $true
+        version = $definition.version; sha256 = $definition.sha256
+    }
+    if ($IncludeContent) { $result['content'] = [System.Text.Encoding]::UTF8.GetString($bytes) }
+    return $result
+}
+
+function Assert-DevKitPathSafe {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [ValidateSet('directory', 'file')][string]$Kind = 'file'
+    )
+    $absolute = [System.IO.Path]::GetFullPath($Path)
+    $rootPart = [System.IO.Path]::GetPathRoot($absolute)
+    $rest = $absolute.Substring($rootPart.Length)
+    $parts = $rest.Split([char[]]@('\', '/'), [System.StringSplitOptions]::RemoveEmptyEntries)
+    $current = $rootPart
+    for ($i = 0; $i -lt $parts.Length; $i++) {
+        $current = Join-Path $current $parts[$i]
+        $attrs = [System.IO.FileInfo]::new($current).Attributes
+        if ([int]$attrs -eq -1) { continue }
+        if (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "Symlink rejected: $current"
+        }
+        if ($i -lt ($parts.Length - 1) -or $Kind -eq 'directory') {
+            if (($attrs -band [System.IO.FileAttributes]::Directory) -eq 0) {
+                throw "Not a directory: $current"
+            }
+        }
+        elseif (($attrs -band [System.IO.FileAttributes]::Directory) -ne 0) {
+            throw "Unsafe file (special file or hardlink): $current"
+        }
+    }
+    return $absolute
+}
+
+function Invoke-DevKitGitIsolated {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string]$WorkingDir,
+        [Parameter(Mandatory = $true)][string[]]$Args
+    )
+    $savedEnv = @{}
+    foreach ($k in [System.Environment]::GetEnvironmentVariables().Keys) {
+        if ($k -like "GIT_*") {
+            $savedEnv[$k] = [System.Environment]::GetEnvironmentVariable($k)
+            [System.Environment]::SetEnvironmentVariable($k, $null)
+        }
+    }
+    $globalConfig = if ($IsWindows -or ($env:OS -like "*Windows*")) { "NUL" } else { "/dev/null" }
+    [System.Environment]::SetEnvironmentVariable("GIT_CONFIG_NOSYSTEM", "1")
+    [System.Environment]::SetEnvironmentVariable("GIT_CONFIG_GLOBAL", $globalConfig)
+    try {
+        $out = (& git -C $WorkingDir -c "core.hooksPath=/dev/null" @Args 2>&1)
+        if ($LASTEXITCODE -ne 0) { return $null }
+        return ($out | Out-String).Trim()
+    }
+    finally {
+        [System.Environment]::SetEnvironmentVariable("GIT_CONFIG_NOSYSTEM", $null)
+        [System.Environment]::SetEnvironmentVariable("GIT_CONFIG_GLOBAL", $null)
+        foreach ($k in $savedEnv.Keys) {
+            [System.Environment]::SetEnvironmentVariable($k, $savedEnv[$k])
+        }
+    }
+}
+
+function Confirm-DevKitCheckout {
+    [CmdletBinding()]
+    param(
+        [AllowNull()][AllowEmptyString()][string]$Root
+    )
+    if ([string]::IsNullOrWhiteSpace($Root)) {
+        throw "Invalid DevKit root: path cannot be empty"
+    }
+    $resolved = Assert-DevKitPathSafe -Path $Root -Kind 'directory'
+    if ([int]([System.IO.FileInfo]::new($resolved).Attributes) -eq -1) {
+        $display = Resolve-DevKitCanonicalPath -Path $resolved
+        throw "DevKit checkout not found: $display"
+    }
+    $canonical = (Resolve-DevKitCanonicalPath -Path $resolved).TrimEnd('\', '/')
+    if ($canonical.Length -eq 2 -and $canonical[1] -eq ':') { $canonical += '\' }
+
+    $dotGit = Join-Path $canonical ".git"
+    $dotGitAttrs = [System.IO.FileInfo]::new($dotGit).Attributes
+    if ([int]$dotGitAttrs -eq -1) {
+        throw "DevKit checkout requires a Git repository"
+    }
+    $dotGitKind = if (($dotGitAttrs -band [System.IO.FileAttributes]::Directory) -ne 0) { 'directory' } else { 'file' }
+    Assert-DevKitPathSafe -Path $dotGit -Kind $dotGitKind | Out-Null
+
+    $topRaw = Invoke-DevKitGitIsolated -WorkingDir $canonical -Args @('rev-parse', '--path-format=absolute', '--show-toplevel')
+    if ([string]::IsNullOrWhiteSpace($topRaw)) {
+        throw "Invalid DevKit Git checkout identity"
+    }
+    $topSafe = Assert-DevKitPathSafe -Path $topRaw -Kind 'directory'
+    $top = Resolve-DevKitCanonicalPath -Path $topSafe
+    if (-not (Test-DevKitSamePath $top $canonical)) {
+        throw "DevKit path must be the Git checkout root"
+    }
+
+    $originUrl = Invoke-DevKitGitIsolated -WorkingDir $canonical -Args @('config', '--local', '--no-includes', '--get', 'remote.origin.url')
+    if ([string]::IsNullOrWhiteSpace($originUrl) -or
+        $originUrl -notmatch '^(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([\w.-]+/[\w.-]+?)(?:\.git)?/?$') {
+        throw "DevKit origin must match vimanoelkkj/agent-devkit"
+    }
+    if ($Matches[1].ToLowerInvariant() -ne 'vimanoelkkj/agent-devkit') {
+        throw "DevKit origin must match vimanoelkkj/agent-devkit"
+    }
+
+    $requiredDirs = @('bin', 'src', 'core', 'core/skills', 'core/policy', 'profiles', 'registry')
+    foreach ($dirRel in $requiredDirs) {
+        $dirPath = Assert-DevKitPathSafe -Path (Join-Path $canonical $dirRel) -Kind 'directory'
+        if ([int]([System.IO.FileInfo]::new($dirPath).Attributes) -eq -1) {
+            throw "Invalid DevKit checkout: missing directory $dirRel"
+        }
+    }
+    $requiredFiles = @(
+        'bin/agent-devkit.mjs',
+        'bin/agent-devkit.ps1',
+        'src/devkit-engine.mjs',
+        'src/DevKit.Engine.psm1',
+        'src/devkit-policy.mjs',
+        'core/policy/universal/policy.json',
+        'registry/third-party.json'
+    )
+    foreach ($fileRel in $requiredFiles) {
+        $filePath = Assert-DevKitPathSafe -Path (Join-Path $canonical $fileRel) -Kind 'file'
+        if ([int]([System.IO.FileInfo]::new($filePath).Attributes) -eq -1) {
+            throw "Invalid DevKit checkout: missing file $fileRel"
+        }
+    }
+
+    $regPath = Join-Path $canonical 'registry/third-party.json'
+    $reg = try { [System.IO.File]::ReadAllText($regPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json } catch { $null }
+    if ($null -eq $reg -or $reg -isnot [System.Management.Automation.PSCustomObject] -or $reg.registry -isnot [System.Management.Automation.PSCustomObject]) {
+        throw "Invalid DevKit registry: registry/third-party.json"
+    }
+    Resolve-DevKitPolicy -Ref 'universal' -DevKitRoot $canonical | Out-Null
+    return $canonical
+}
+
+function Resolve-DevKitRoot {
+    [CmdletBinding()]
+    param(
+        [AllowNull()][AllowEmptyString()][string]$ExplicitRoot = $null,
+        [System.Collections.IDictionary]$Env = $null,
+        [AllowNull()][AllowEmptyString()][string]$HomeDir = $null
+    )
+    if ($PSBoundParameters.ContainsKey('ExplicitRoot') -and $null -ne $ExplicitRoot) {
+        if ([string]::IsNullOrWhiteSpace($ExplicitRoot)) {
+            throw "Invalid explicit DevKit root: path cannot be empty"
+        }
+        $canon = Confirm-DevKitCheckout -Root $ExplicitRoot
+        return [ordered]@{ devkitRoot = $canon; source = 'explicit'; repository = 'vimanoelkkj/agent-devkit' }
+    }
+
+    $hasEnvVar = $false
+    $envVal = $null
+    if ($PSBoundParameters.ContainsKey('Env') -and $null -ne $Env) {
+        if ($Env.Contains('AGENT_DEVKIT_HOME') -and $null -ne $Env['AGENT_DEVKIT_HOME']) {
+            $hasEnvVar = $true
+            $envVal = [string]$Env['AGENT_DEVKIT_HOME']
+        }
+    }
+    else {
+        $allEnv = [System.Environment]::GetEnvironmentVariables()
+        if ($allEnv.Contains('AGENT_DEVKIT_HOME') -and $null -ne $allEnv['AGENT_DEVKIT_HOME']) {
+            $hasEnvVar = $true
+            $envVal = [string]$allEnv['AGENT_DEVKIT_HOME']
+        }
+    }
+    if ($hasEnvVar) {
+        if ([string]::IsNullOrWhiteSpace($envVal)) {
+            throw "Invalid AGENT_DEVKIT_HOME: path cannot be empty"
+        }
+        $canon = Confirm-DevKitCheckout -Root $envVal
+        return [ordered]@{ devkitRoot = $canon; source = 'env'; repository = 'vimanoelkkj/agent-devkit' }
+    }
+
+    $resolvedHome = if ($PSBoundParameters.ContainsKey('HomeDir')) {
+        $HomeDir
+    } elseif ($PSBoundParameters.ContainsKey('Env') -and $null -ne $Env -and -not [string]::IsNullOrWhiteSpace([string]$Env['HOME'])) {
+        [string]$Env['HOME']
+    } elseif ($PSBoundParameters.ContainsKey('Env') -and $null -ne $Env -and -not [string]::IsNullOrWhiteSpace([string]$Env['USERPROFILE'])) {
+        [string]$Env['USERPROFILE']
+    } elseif (-not [string]::IsNullOrWhiteSpace($env:HOME)) {
+        $env:HOME
+    } elseif (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
+        $env:USERPROFILE
+    } else {
+        $HOME
+    }
+    if ([string]::IsNullOrWhiteSpace($resolvedHome)) {
+        throw "HOME directory is unavailable for portable DevKit resolution"
+    }
+    $cleanHome = Assert-DevKitPathSafe -Path $resolvedHome -Kind 'directory'
+    if ([int]([System.IO.FileInfo]::new($cleanHome).Attributes) -eq -1) {
+        throw "HOME directory does not exist for portable DevKit resolution"
+    }
+
+    $candidates = @(
+        @{ dir = 'dev'; source = 'home:dev' },
+        @{ dir = 'Projetos'; source = 'home:Projetos' }
+    )
+    foreach ($c in $candidates) {
+        $parent = Join-Path $cleanHome $c.dir
+        if ([int]([System.IO.FileInfo]::new($parent).Attributes) -ne -1) {
+            Assert-DevKitPathSafe -Path $parent -Kind 'directory' | Out-Null
+        }
+        $candidate = Join-Path $parent 'agent-devkit'
+        if ([int]([System.IO.FileInfo]::new($candidate).Attributes) -eq -1) { continue }
+        $canon = Confirm-DevKitCheckout -Root $candidate
+        return [ordered]@{ devkitRoot = $canon; source = $c.source; repository = 'vimanoelkkj/agent-devkit' }
+    }
+    throw 'Agent DevKit checkout not found (checked AGENT_DEVKIT_HOME, $HOME/dev/agent-devkit, $HOME/Projetos/agent-devkit)'
+}
+
 Export-ModuleMember -Function `
+    Confirm-DevKitCheckout, `
+    Resolve-DevKitRoot, `
+    Resolve-DevKitPolicy, `
     Get-DevKitSha256, `
     Test-DevKitSamePath, `
     Get-DevKitOriginRepository, `

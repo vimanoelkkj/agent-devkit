@@ -100,16 +100,19 @@ jobs:
             }
           }
 
-      - name: Run Node.js Cross-Platform Test Suite (187 tests)
-        run: |
-          node --test tests/devkit-linux.test.mjs tests/devkit-linux-resources.test.mjs tests/devkit-checkout-state.test.mjs tests/cross-platform-p0.test.mjs tests/cross-engine-checkout.test.mjs
-          if ($LASTEXITCODE -ne 0) {
-            throw "Node.js test suite failed with exit code $LASTEXITCODE"
-          }
+      # Test classes are declared in tests/manifest.json; the runner fails on any
+      # unclassified test file, so coverage cannot silently shrink. No fixed counts.
+      # CI=true enables strict mode: a missing symlink/PowerShell capability fails
+      # instead of skipping.
+      - name: Unit tests
+        run: node scripts/run-tests.mjs --class unit
 
-      - name: Run PowerShell Cross-Platform Test Suite (238 assertions)
-        run: |
-          pwsh tests/devkit-engine.test.ps1
-          if ($LASTEXITCODE -ne 0) {
-            throw "PowerShell test suite failed with exit code $LASTEXITCODE"
-          }
+      - name: Integration tests
+        run: node scripts/run-tests.mjs --class integration
+
+      - name: Environmental tests (PowerShell 7 engine and cross-engine parity)
+        run: node scripts/run-tests.mjs --class environmental
+
+      - name: Operational tests (Linux-only migration runner, scratch roots)
+        if: runner.os == 'Linux'
+        run: node scripts/run-tests.mjs --class operational

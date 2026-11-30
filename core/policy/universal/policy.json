@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "id": "universal",
+  "status": "pending-owner",
+  "version": null,
+  "file": null,
+  "sha256": null,
+  "note": "The original universal policy is unavailable on this machine. The owner must supply its content; nothing is reconstructed or substituted. The Atomic Commits & CI Recovery section in core/instructions/AI_RULES.md is a separate document and is not this policy."
+}
