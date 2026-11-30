@@ -2,6 +2,7 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { profileShow, sync, verify } from '../src/devkit-engine.mjs';
+import { resolvePolicy } from '../src/devkit-policy.mjs';
 
 try {
   if (Number(process.versions.node.split('.')[0]) < 24) throw new Error('Node.js 24+ required');
@@ -11,8 +12,16 @@ try {
   if (command === 'profile') {
     if (args.shift() !== 'show' || args.length !== 1) throw new Error('Usage: profile show <name>');
     console.log(JSON.stringify(profileShow(devkitRoot, args[0]), null, 2));
+  } else if (command === 'policy') {
+    const usage = 'Usage: policy resolve <id|devkit:policy/id[@version]> [--content]';
+    const rest = args.slice(2);
+    if (args[0] !== 'resolve' || !args[1] || rest.some(a => a !== '--content') || rest.length > 1) throw new Error(usage);
+    const result = resolvePolicy(devkitRoot, args[1], { includeContent: rest.length === 1 });
+    console.log(JSON.stringify(result, null, 2));
+    // Exit 3: valid contract but the policy text is unavailable (pending-owner); report, never substitute.
+    process.exitCode = result.available ? 0 : 3;
   } else {
-    if (!['sync', 'verify'].includes(command)) throw new Error('Supported commands: profile show, sync [--dry-run], verify');
+    if (!['sync', 'verify'].includes(command)) throw new Error('Supported commands: profile show, policy resolve, sync [--dry-run], verify');
     const options = { devkitRoot, projectDir: process.cwd() };
     const seen = new Set();
     while (args.length) {

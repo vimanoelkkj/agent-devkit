@@ -16,6 +16,7 @@
     "tests/devkit-linux.test.mjs": { "class": "integration" },
     "tests/devkit-linux-resources.test.mjs": { "class": "integration" },
     "tests/devkit-checkout-state.test.mjs": { "class": "integration" },
+    "tests/devkit-policy.test.mjs": { "class": "integration" },
     "tests/cross-engine-checkout.test.mjs": { "class": "environmental", "requires": ["pwsh"] },
     "tests/devkit-engine.test.ps1": { "class": "environmental", "requires": ["pwsh"], "runner": "pwsh" },
     "tests/migrate-2db.test.mjs": { "class": "operational", "requires": ["linux"] },
