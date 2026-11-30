@@ -1,0 +1,25 @@
+{
+  "classes": {
+    "unit": "Pure logic; no Git, network, symlinks or PowerShell. Runs everywhere.",
+    "integration": "Hermetic fixtures in temporary directories (git, filesystem). Individual tests that need symlinks gate themselves with tests/support/capabilities.mjs.",
+    "environmental": "Needs a provisioned tool (PowerShell 7). Skipped with an explicit reason locally; a failure in strict mode (CI).",
+    "operational": "Exercises the Linux-only migration runner with scratch roots. Never touches a real consumer."
+  },
+  "files": {
+    "tests/effort-classifier.test.mjs": { "class": "unit" },
+    "tests/aer-claude-adapter.test.mjs": { "class": "unit" },
+    "tests/aer-claude-hooks.test.mjs": { "class": "unit" },
+    "tests/atomic-commits-policy.test.mjs": { "class": "unit" },
+    "tests/cross-platform-p0.test.mjs": { "class": "unit" },
+    "tests/canonical-profiles.test.mjs": { "class": "integration" },
+    "tests/vitor-exe-profile.test.mjs": { "class": "integration" },
+    "tests/devkit-linux.test.mjs": { "class": "integration" },
+    "tests/devkit-linux-resources.test.mjs": { "class": "integration" },
+    "tests/devkit-checkout-state.test.mjs": { "class": "integration" },
+    "tests/cross-engine-checkout.test.mjs": { "class": "environmental", "requires": ["pwsh"] },
+    "tests/devkit-engine.test.ps1": { "class": "environmental", "requires": ["pwsh"], "runner": "pwsh" },
+    "tests/migrate-2db.test.mjs": { "class": "operational", "requires": ["linux"] },
+    "tests/migration-guards.test.mjs": { "class": "operational", "requires": ["linux"] },
+    "tests/migration-preflight.test.mjs": { "class": "operational", "requires": ["linux"] }
+  }
+}

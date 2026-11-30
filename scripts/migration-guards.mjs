@@ -33,10 +33,14 @@ export const status = root => git(root, 'status', '--porcelain=v1', '-z', '--unt
 
 export class Transaction {
   constructor(roots, journal, existing, { id = randomUUID(), scope = 'scratch' } = {}) {
+    if (scope === 'scratch') assert(roots.every(p => typeof p === 'string' && p.startsWith('/tmp/')) && typeof journal === 'string' && journal.startsWith('/tmp/'), 'scratch only');
+    else {
+      assert.equal(scope, 'execute');
+      assert.deepEqual(roots, ['/home/zzzzz/dev/agent-devkit', '/home/zzzzz/dev/chopp-delivery']);
+    }
     this.roots = roots.map(p => fs.realpathSync(p));
     if (scope === 'scratch') assert(this.roots.every(p => p.startsWith('/tmp/')) && journal.startsWith('/tmp/'), 'scratch only');
     else {
-      assert.equal(scope, 'execute');
       assert.deepEqual(this.roots, ['/home/zzzzz/dev/agent-devkit', '/home/zzzzz/dev/chopp-delivery']);
       assert(journal.startsWith(this.roots[0] + '/state/chopp-delivery/migration-backups/'));
     }

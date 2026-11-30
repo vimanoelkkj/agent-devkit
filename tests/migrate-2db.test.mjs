@@ -3,7 +3,7 @@ import path from 'node:path';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { spawnSync } from 'node:child_process';
-import { runMigration, recoverMigration, fileMeta } from '../scripts/migrate-2db.mjs';
+import { runMigration, recoverMigration, preflightMigration, fileMeta } from '../scripts/migrate-2db.mjs';
 import { git, status, sha } from '../scripts/migration-guards.mjs';
 import { makeSeeds, migrationFixture } from './migration-fixture.mjs';
 const base = fs.mkdtempSync('/tmp/devkit-runner-tests-'), seeds = makeSeeds(base);
@@ -109,6 +109,17 @@ for (const stage of ['after-local-retirement', 'after-seed', 'after-release']) {
 scenario('real-paths-rejected-before-any-mutation', async f => {
   await assert.rejects(runMigration({ ...f.config, mode: 'real' }), /scratch/);
   await assert.rejects(runMigration({ ...f.config, projectDir: '/home/zzzzz/dev/chopp-delivery' }), /scratch root/);
+  restored(f);
+});
+scenario('nonexistent-roots-rejected-before-any-mutation', async f => {
+  await assert.rejects(runMigration({ ...f.config, devkitRoot: '/nonexistent/devkit' }), /scratch root/);
+  await assert.rejects(runMigration({ ...f.config, projectDir: '/nonexistent/chopp-delivery' }), /scratch root/);
+  await assert.rejects(runMigration({ ...f.config, mode: 'execute' }), { code: 'ERR_ASSERTION' });
+  await assert.rejects(runMigration({ ...f.config, devkitRoot: '/tmp/nonexistent-devkit-root' }), /ENOENT/);
+  await assert.rejects(runMigration({ ...f.config, projectDir: '/tmp/nonexistent-project-root' }), /ENOENT/);
+  const preflight = preflightMigration({ ...f.config, projectDir: '/nonexistent/chopp-delivery' });
+  assert.equal(preflight.status, 'preflight-blocked');
+  assert.match(preflight.error, /scratch root/);
   restored(f);
 });
 scenario('cli-import-and-recovery-entrypoints', async f => {

@@ -42,8 +42,15 @@ const replacements = [
 
 function boundary(config) {
   assert(['scratch', 'execute'].includes(config.mode), 'explicit scratch or execute mode required');
-  const roots = [config.devkitRoot, config.projectDir].map(p => {
-    assert(path.isAbsolute(p)); safe(p); const real = fs.realpathSync(p);
+  const raw = [config.devkitRoot, config.projectDir];
+  for (const p of raw) assert(path.isAbsolute(p));
+  if (config.mode === 'scratch') {
+    for (const p of raw) assert(p.startsWith('/tmp/'), 'scratch root must be under /tmp');
+  } else {
+    assert.deepEqual(raw, ['/home/zzzzz/dev/agent-devkit', '/home/zzzzz/dev/chopp-delivery']);
+  }
+  const roots = raw.map(p => {
+    safe(p); const real = fs.realpathSync(p);
     assert.equal(real, p, 'canonical root required');
     if (config.mode === 'scratch') assert(real.startsWith('/tmp/'), 'scratch root must be under /tmp');
     assert(fs.lstatSync(path.join(real, '.git')).isDirectory(), 'independent Git checkout required');

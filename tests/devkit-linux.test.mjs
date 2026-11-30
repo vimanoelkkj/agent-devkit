@@ -7,6 +7,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { plan, profileShow, sync, verify } from '../src/devkit-engine.mjs';
+import { needs } from './support/capabilities.mjs';
 
 const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const cli = path.join(repository, 'bin/agent-devkit.mjs');
@@ -182,7 +183,7 @@ test('rejects traversal in Skill names, profile names and locked paths', t => {
   assert.throws(() => verify(f.options), /Unsafe/);
 });
 for (const kind of ['target-parent', 'target-file', 'source-file', 'source-directory', 'manifest', 'lock', 'state', 'project']) {
-  test(`rejects symlink: ${kind}, including dangling links`, t => {
+  test(`rejects symlink: ${kind}, including dangling links`, { skip: needs('symlink') }, t => {
     const f = fixture(t, { manifest: kind !== 'state' });
     const outside = path.join(f.root, 'outside');
     fs.mkdirSync(outside);

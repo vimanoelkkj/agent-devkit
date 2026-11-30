@@ -7,6 +7,7 @@ import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { plan, sync, verify } from '../src/devkit-engine.mjs';
+import { needs } from './support/capabilities.mjs';
 
 const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -204,7 +205,7 @@ for (const [key, value] of [
 for (const kind of ['hook-source', 'instruction-source', 'hook-target', 'instruction-target', 'hook-parent']) {
   for (const link of ['symlink', 'hardlink']) {
     if (kind === 'hook-parent' && link === 'hardlink') continue;
-    test(`rejects ${link} at ${kind} without touching its referent`, t => {
+    test(`rejects ${link} at ${kind} without touching its referent`, { skip: link === 'symlink' && needs('symlink') }, t => {
       const f = fixture(t);
       const outside = path.join(f.root, 'outside');
       put(outside, 'do not touch');
@@ -226,7 +227,7 @@ for (const kind of ['hook-source', 'instruction-source', 'hook-target', 'instruc
   }
 }
 
-test('a dangling instruction link is rejected', t => {
+test('a dangling instruction link is rejected', { skip: needs('symlink') }, t => {
   const f = fixture(t);
   fs.symlinkSync(path.join(f.root, 'absent'), path.join(f.projectDir, 'CLAUDE.md'));
   assert.throws(() => sync(f.options), /Symlink/);
@@ -313,7 +314,7 @@ test('switching profiles on the same consumer cannot adopt previously managed in
   assert.deepEqual(snapshot(f.root), before);
 });
 
-test('unselected resource directories do not affect an instructions-only plan', t => {
+test('unselected resource directories do not affect an instructions-only plan', { skip: needs('symlink') }, t => {
   const f = fixture(t);
   f.update({ skills: [], hooks: [], instructions: ['AGENTS.md'] });
   fs.symlinkSync(path.join(f.root, 'absent'), path.join(f.projectDir, '.claude'));
@@ -322,7 +323,7 @@ test('unselected resource directories do not affect an instructions-only plan', 
   assert.equal(verify(f.options).verified, true);
 });
 
-test('adding an unrequested .claude symlink cannot affect an explicit .agents-only Skills plan', t => {
+test('adding an unrequested .claude symlink cannot affect an explicit .agents-only Skills plan', { skip: needs('symlink') }, t => {
   const f = fixture(t);
   f.update({ hooks: [], instructions: [], targets: { skills: ['.agents/skills'] } });
   fs.symlinkSync(path.join(f.root, 'absent'), path.join(f.projectDir, '.claude'));

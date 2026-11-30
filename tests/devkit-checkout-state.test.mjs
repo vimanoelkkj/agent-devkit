@@ -5,6 +5,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { plan, sync, verify } from '../src/devkit-engine.mjs';
+import { needs } from './support/capabilities.mjs';
 
 const put = (file, bytes) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, bytes); };
 const git = (dir, ...args) => execFileSync('git', ['-C', dir, '-c', 'core.hooksPath=/dev/null', ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -150,7 +151,7 @@ test('profile namespaces stay isolated even for the same permitted repository', 
   assert.notEqual(a.lockPath, b.lockPath); assert.equal(verify(f.a).verified, true); assert.equal(verify(beta).verified, true);
 });
 
-for (const kind of ['checkout', 'state', 'lock', 'git', 'hardlink']) test(`reject dangerous ${kind} link`, t => {
+for (const kind of ['checkout', 'state', 'lock', 'git', 'hardlink']) test(`reject dangerous ${kind} link`, { skip: kind !== 'hardlink' && needs('symlink') }, t => {
   const f = fixture(t);
   if (kind === 'checkout') { fs.symlinkSync(f.a.projectDir, path.join(f.root, 'alias')); f.a.projectDir = path.join(f.root, 'alias'); }
   if (kind === 'state') fs.symlinkSync(f.b.projectDir, path.join(f.devkitRoot, 'state'));
@@ -251,7 +252,7 @@ test('an actual failed lock rename rolls back both target writes', t => {
   assert.equal(fs.existsSync(path.join(f.devkitRoot, 'state')), false);
   assert.equal(fs.readdirSync(f.devkitRoot).some(n => n.endsWith('.sync')), false);
 });
-test('PowerShell default selection stays legacy and never selects scoped state', t => {
+test('PowerShell default selection stays legacy and never selects scoped state', { skip: needs('pwsh') }, t => {
   const f = fixture(t), scoped = sync(f.a);
   const module = path.resolve(import.meta.dirname, '../src/DevKit.Engine.psm1');
   const quote = text => "'" + text.replaceAll("'", "''") + "'";
