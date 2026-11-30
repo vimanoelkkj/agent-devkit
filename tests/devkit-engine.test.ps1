@@ -948,6 +948,24 @@ finally {
     Remove-Item -Path $discoverHome -Recurse -Force -ErrorAction SilentlyContinue
 }
 
+Write-Host "`nTest 17: Atomic Commits & CI Recovery shared policy propagation" -ForegroundColor Yellow
+
+$coreAirules = Resolve-DevKitInstruction -InstructionName "AI_RULES.md" -ProfileName "rp-doces" -DevKitRoot $devKitRoot
+Assert-True ($null -ne $coreAirules) "Core fallback resolves AI_RULES.md when profile has no override"
+Assert-Equal $coreAirules.source "core" "Unpinned profile without AI_RULES.md override falls back to source 'core'"
+$coreText = Get-Content -Path $coreAirules.sourcePath -Raw
+Assert-True ($coreText -match "Atomic Commits & CI Recovery") "Core AI_RULES.md contains Atomic Commits & CI Recovery policy"
+
+$choppAirules = Resolve-DevKitInstruction -InstructionName "AI_RULES.md" -ProfileName "chopp-delivery" -DevKitRoot $devKitRoot
+Assert-Equal $choppAirules.source "profile:chopp-delivery" "chopp-delivery overrides AI_RULES.md with scoped policy"
+$choppText = Get-Content -Path $choppAirules.sourcePath -Raw
+Assert-True ($choppText -match "Atomic Commits & CI Recovery") "chopp-delivery AI_RULES.md propagates Atomic Commits & CI Recovery"
+
+$rpClaude = Resolve-DevKitInstruction -InstructionName "CLAUDE.md" -ProfileName "rp-doces" -DevKitRoot $devKitRoot
+$rpAgents = Resolve-DevKitInstruction -InstructionName "AGENTS.md" -ProfileName "rp-doces" -DevKitRoot $devKitRoot
+Assert-True ((Get-Content -Path $rpClaude.sourcePath -Raw) -match "Atomic Commits & CI Recovery") "rp-doces CLAUDE.md propagates Atomic Commits & CI Recovery"
+Assert-True ((Get-Content -Path $rpAgents.sourcePath -Raw) -match "Atomic Commits & CI Recovery") "rp-doces AGENTS.md propagates Atomic Commits & CI Recovery"
+
 Write-Host "`n=== TEST SUMMARY ===" -ForegroundColor Cyan
 Write-Host "Passed: $passCount" -ForegroundColor Green
 Write-Host "Failed: $failCount" -ForegroundColor $(if ($failCount -gt 0) { "Red" } else { "DarkGray" })

@@ -26,6 +26,20 @@ Política compartilhada apenas do perfil `chopp-delivery`, aplicada na raiz do c
 11. **Subagentes:** não presuma herança automática de instruções. Quando a delegação for autorizada e útil, forneça objetivo, escopo, restrições relevantes e o caminho desta política no consumidor; exija sua leitura e repasse a regra de Graphify a quem explorar ou alterar código. Preserve a hierarquia de instruções e evite exploração duplicada.
 12. **Handoffs concisos:** use a compactação nativa quando disponível e mantenha um resumo apenas quando a continuidade exigir. Retenha objetivo, autorizações, decisões, arquivos alterados, estado não commitado, validações, bloqueios e próximo passo. Omita logs redundantes e segredos. Ao retomar, confira arquivos e estado do Git antes de confiar no resumo.
 
+## Atomic Commits & CI Recovery
+
+1. **Commits atômicos, semânticos e validados:** cada commit deve ser atômico, com mensagem semântica e validação local correspondente antes de fechar a mudança.
+2. **Gates locais pertinentes antes do push:** execute os gates locais relevantes (`npm run typecheck`, `npm run lint`, testes afetados) antes de publicar.
+3. **Investigar falhas de CI e identificar o commit responsável:** diante de falha no CI, diagnostique a causa raiz e identifique exatamente o commit responsável.
+4. **Incorporar correções do mesmo escopo ao commit original:** em histórico não compartilhado ou branch autorizada, consolide a correção no commit original via `amend` ou `fixup`/`autosquash`.
+5. **Evitar commits de emenda desnecessários:** não crie commits extras de remendo quando a correção pertencer ao mesmo commit ainda consolidável.
+6. **Preservar alterações semanticamente independentes:** mantenha mudanças independentes em commits separados e preserve trabalho não relacionado.
+7. **Proibir enfraquecimento de testes para obter CI verde:** nunca remova asserções, relaxe expectativas ou adicione skips para forçar aprovação.
+8. **Tratar falhas transitórias de infraestrutura separadamente:** falhas transitórias de rede, runner ou provedor devem ser tratadas à parte, sem commits artificiais.
+9. **`--force-with-lease` restrito e explícito:** permitido somente em branches de desenvolvimento autorizadas, com SHA remoto esperado explícito e ausência de alterações concorrentes.
+10. **Proibir reescrita não autorizada de histórico compartilhado:** é proibida a reescrita não autorizada de `main`, branches protegidas, releases e histórico compartilhado.
+11. **Confirmar CI verde no SHA definitivo:** confirme todos os checks verdes exatamente no SHA definitivo publicado.
+
 ## Scripts úteis (`package.json`)
 
 `npm run typecheck` · `npm run lint` · `npm run test:backend` · `npm test` · `npm run build` · `npm run db:init` (D1 local).
