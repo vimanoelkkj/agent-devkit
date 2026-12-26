@@ -87,6 +87,77 @@ try {
     $null = Remove-DevKitProfileSkill @arguments -SkillName 'fixture-core'
     $empty = [IO.File]::ReadAllText($path) | ConvertFrom-Json
     Assert-Profile ($empty.skills -is [array] -and $empty.skills.Count -eq 0) 'Removing the last skill must leave an empty array'
+
+    # DK-R01-E01: Exact top-level property matching and case-ambiguity rejection
+    foreach ($ambiguous in @(
+        @{ Json = '{"name":"fixture","Skills":["previous"]}'; Action = { Add-DevKitProfileSkill @arguments -SkillName 'fixture-core' }; Msg = 'ambiguous' },
+        @{ Json = '{"name":"fixture","Skills":["fixture-core"]}'; Action = { Remove-DevKitProfileSkill @arguments -SkillName 'fixture-core' }; Msg = 'ambiguous' },
+        @{ Json = '{"name":"fixture","ThirdPartySkills":["graphify"]}'; Action = { Add-DevKitProfileSkill @arguments -SkillName 'caveman' }; Msg = 'ambiguous' },
+        @{ Json = '{"name":"fixture","skills":["a"],"Skills":["b"]}'; Action = { Add-DevKitProfileSkill @arguments -SkillName 'fixture-core' }; Msg = 'duplicate|ambiguous' },
+        @{ Json = '{"name":"fixture","skills":["a"],"skills":["fixture-core"]}'; Action = { Remove-DevKitProfileSkill @arguments -SkillName 'fixture-core' }; Msg = 'duplicate' }
+    )) {
+        [IO.File]::WriteAllText($path, $ambiguous.Json)
+        $before = [IO.File]::ReadAllText($path)
+        $errMsg = ''
+        try { $null = & $ambiguous.Action } catch { $errMsg = $_.Exception.Message }
+        Assert-Profile ($errMsg -match $ambiguous.Msg) "E01 expected error matching '$($ambiguous.Msg)' for $($ambiguous.Json), got '$errMsg'"
+        Assert-Profile ([IO.File]::ReadAllText($path) -ceq $before) "E01 rejected mutation modified file for $($ambiguous.Json)"
+    }
+
+    # Verify unrelated property with different case in nested object is NOT treated as ambiguous
+    [IO.File]::WriteAllText($path, '{"name":"fixture","future":{"Skills":["keep"]},"skills":["previous"]}')
+    $null = Add-DevKitProfileSkill @arguments -SkillName 'fixture-core'
+    $nestedCase = [IO.File]::ReadAllText($path) | ConvertFrom-Json
+    Assert-Profile (($nestedCase.future.Skills -join ',') -eq 'keep') 'E01 modified nested Skills property'
+    Assert-Profile (($nestedCase.skills -join ',') -eq 'previous,fixture-core') 'E01 failed to update canonical skills property'
+
+    # DK-R01-E02: Invalid declaration value types must be rejected before writing
+    foreach ($listName in @('skills', 'thirdPartySkills')) {
+        $targetSkill = if ($listName -eq 'skills') { 'fixture-core' } else { 'caveman' }
+        foreach ($badValue in @('null', '{}', '"fixture-core"', '123', 'true', '[123]', '[null]')) {
+            [IO.File]::WriteAllText($path, "{`"name`":`"fixture`",`"$listName`":$badValue,`"extra`":1}")
+            $before = [IO.File]::ReadAllText($path)
+            $errMsg = ''
+            try { $null = Add-DevKitProfileSkill @arguments -SkillName $targetSkill } catch { $errMsg = $_.Exception.Message }
+            Assert-Profile ($errMsg -like '*array*' -or $errMsg -like '*string*') "E02 add expected type error for $listName=$badValue, got '$errMsg'"
+            Assert-Profile ([IO.File]::ReadAllText($path) -ceq $before) "E02 add modified file for $listName=$badValue"
+
+            $errMsg = ''
+            try { $null = Remove-DevKitProfileSkill @arguments -SkillName $targetSkill } catch { $errMsg = $_.Exception.Message }
+            Assert-Profile ($errMsg -like '*array*' -or $errMsg -like '*string*' -or $errMsg -like '*not declared*') "E02 remove expected error for $listName=$badValue, got '$errMsg'"
+            Assert-Profile ([IO.File]::ReadAllText($path) -ceq $before) "E02 remove modified file for $listName=$badValue"
+        }
+    }
+
+    # Valid empty array remains supported for add
+    [IO.File]::WriteAllText($path, '{"name":"fixture","skills":[],"thirdPartySkills":[]}')
+    $null = Add-DevKitProfileSkill @arguments -SkillName 'fixture-core'
+    $afterEmptyAdd = [IO.File]::ReadAllText($path) | ConvertFrom-Json
+    Assert-Profile (($afterEmptyAdd.skills -join ',') -eq 'fixture-core') 'E02 failed adding to empty skills array'
+    Assert-Profile ($afterEmptyAdd.thirdPartySkills -is [array] -and $afterEmptyAdd.thirdPartySkills.Count -eq 0) 'E02 altered unrelated empty thirdPartySkills array'
+
+    # DK-R01-E03: Case-insensitive duplicate detection consistent with catalog
+    [IO.File]::WriteAllText($path, '{"name":"fixture","skills":["FIXTURE-CORE"],"thirdPartySkills":["GRAPHIFY"]}')
+    Assert-Rejected { Add-DevKitProfileSkill @arguments -SkillName 'fixture-core' } 'already declared'
+    Assert-Rejected { Add-DevKitProfileSkill @arguments -SkillName 'graphify' } 'already declared'
+    [IO.File]::WriteAllText($path, '{"name":"fixture","skills":["previous","FIXTURE-CORE"],"thirdPartySkills":["GRAPHIFY"]}')
+    $removedCase = $null
+    try { $removedCase = Remove-DevKitProfileSkill @arguments -SkillName 'fixture-core' }
+    catch { $failures.Add("E03 remove threw for skills case-variant: $($_.Exception.Message)") }
+    if ($null -ne $removedCase) {
+        Assert-Profile ($removedCase.RemovedFrom -eq 'skills') 'E03 remove should match case-insensitively in skills'
+        $afterRemoveCase = [IO.File]::ReadAllText($path) | ConvertFrom-Json
+        Assert-Profile (($afterRemoveCase.skills -join ',') -eq 'previous') 'E03 remove did not remove matching case-variant skill'
+        Assert-Profile (($afterRemoveCase.thirdPartySkills -join ',') -eq 'GRAPHIFY') 'E03 remove modified unrelated pre-existing casing'
+    }
+    $removedTpCase = $null
+    try { $removedTpCase = Remove-DevKitProfileSkill @arguments -SkillName 'graphify' }
+    catch { $failures.Add("E03 remove threw for thirdPartySkills case-variant: $($_.Exception.Message)") }
+    if ($null -ne $removedTpCase) {
+        Assert-Profile ($removedTpCase.RemovedFrom -eq 'thirdPartySkills') 'E03 remove should match case-insensitively in thirdPartySkills'
+        $afterRemoveTpCase = [IO.File]::ReadAllText($path) | ConvertFrom-Json
+        Assert-Profile ($afterRemoveTpCase.thirdPartySkills -is [array] -and $afterRemoveTpCase.thirdPartySkills.Count -eq 0) 'E03 remove did not empty thirdPartySkills'
+    }
 }
 finally {
     Remove-Item -LiteralPath $root -Recurse -Force

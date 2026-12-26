@@ -1013,6 +1013,67 @@ function Get-DevKitSkillInfo {
     return $matches[0]
 }
 
+function Get-DevKitProfileTopLevelTokens {
+    param(
+        [string]$ProfilePath,
+        [string]$Content,
+        [string[]]$CanonicalNames = @('skills', 'thirdPartySkills')
+    )
+
+    $tokens = @([regex]::Matches($Content, '"(?:\\.|[^"\\])*"|[{}\[\],:]|//[^\r\n]*|/\*[\s\S]*?\*/|-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|true|false|null') |
+        Where-Object { -not ($_.Value.StartsWith('//') -or $_.Value.StartsWith('/*')) })
+    if ($tokens.Count -lt 2 -or $tokens[0].Value -ne '{') {
+        throw "Profile '$ProfilePath' must contain a JSON object."
+    }
+
+    $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+    $depth = 1
+    for ($i = 1; $i -lt $tokens.Count; $i++) {
+        $token = $tokens[$i]
+        if ($depth -eq 1 -and $token.Value.StartsWith('"') -and ($i + 1) -lt $tokens.Count -and $tokens[$i + 1].Value -eq ':') {
+            $key = $token.Value | ConvertFrom-Json
+            foreach ($canonical in $CanonicalNames) {
+                if ($key -eq $canonical) {
+                    if ($key -cne $canonical) {
+                        throw "Ambiguous property casing in profile '$ProfilePath': found '$key', expected canonical '$canonical'."
+                    }
+                    if (-not $seen.Add($canonical)) {
+                        throw "Duplicate property '$canonical' in profile '$ProfilePath'."
+                    }
+                }
+            }
+        }
+        if ($token.Value -eq '{' -or $token.Value -eq '[') { $depth++ }
+        if ($token.Value -eq '}' -or $token.Value -eq ']') { $depth-- }
+    }
+
+    return $tokens
+}
+
+function Get-DevKitProfileSkillList {
+    param(
+        [string]$ProfilePath,
+        [psobject]$ProfileObj,
+        [string]$PropertyName
+    )
+
+    $list = [System.Collections.Generic.List[string]]::new()
+    $prop = $ProfileObj.PSObject.Properties | Where-Object { $_.Name -ceq $PropertyName } | Select-Object -First 1
+    if ($null -eq $prop) {
+        return ,$list
+    }
+    if ($prop.Value -isnot [System.Array]) {
+        throw "Profile '$ProfilePath' property '$PropertyName' must be a JSON array of strings."
+    }
+    foreach ($item in $prop.Value) {
+        if ($item -isnot [string]) {
+            throw "Profile '$ProfilePath' property '$PropertyName' must contain only string values."
+        }
+        $list.Add($item)
+    }
+    return ,$list
+}
+
 function Set-DevKitProfileSkillDeclaration {
     param(
         [string]$ProfilePath,
@@ -1024,11 +1085,7 @@ function Set-DevKitProfileSkillDeclaration {
     $json = ConvertTo-Json -InputObject $Skills -Compress
     # Find the top-level declaration in the validated JSON. Leave unrelated
     # values in their original form, including dates, numbers and deep objects.
-    $tokens = @([regex]::Matches($Content, '"(?:\\.|[^"\\])*"|[{}\[\],:]|//[^\r\n]*|/\*[\s\S]*?\*/|-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|true|false|null') |
-        Where-Object { -not ($_.Value.StartsWith('//') -or $_.Value.StartsWith('/*')) })
-    if ($tokens.Count -lt 2 -or $tokens[0].Value -ne '{') {
-        throw "Profile '$ProfilePath' must contain a JSON object."
-    }
+    $tokens = Get-DevKitProfileTopLevelTokens -ProfilePath $ProfilePath -Content $Content -CanonicalNames @($PropertyName)
 
     $depth = 1
     $valueStart = -1
@@ -1049,9 +1106,9 @@ function Set-DevKitProfileSkillDeclaration {
                 }
                 break
             }
-            if ($token.Value.StartsWith('"') -and $tokens[$i + 1].Value -eq ':') {
+            if ($token.Value.StartsWith('"') -and ($i + 1) -lt $tokens.Count -and $tokens[$i + 1].Value -eq ':') {
                 $key = $token.Value | ConvertFrom-Json
-                if ($key -eq $PropertyName) { $valueStart = $tokens[$i + 2].Index }
+                if ($key -ceq $PropertyName) { $valueStart = $tokens[$i + 2].Index }
             }
         }
         if ($token.Value -eq '{' -or $token.Value -eq '[') { $depth++ }
@@ -1079,6 +1136,13 @@ function Add-DevKitProfileSkill {
         throw "Profile '$ProfileName' does not exist at '$profilePath'."
     }
 
+    $content = [System.IO.File]::ReadAllText($profilePath, [System.Text.Encoding]::UTF8)
+    $null = Get-DevKitProfileTopLevelTokens -ProfilePath $profilePath -Content $content
+    $profileObj = $content | ConvertFrom-Json
+
+    $existingSkills = Get-DevKitProfileSkillList -ProfilePath $profilePath -ProfileObj $profileObj -PropertyName "skills"
+    $existingTpSkills = Get-DevKitProfileSkillList -ProfilePath $profilePath -ProfileObj $profileObj -PropertyName "thirdPartySkills"
+
     $catalog = Get-DevKitSkillCatalog -DevKitRoot $DevKitRoot
     $skillMatches = @($catalog | Where-Object { $_.Name -eq $SkillName })
 
@@ -1098,20 +1162,9 @@ function Add-DevKitProfileSkill {
         throw "Skill '$SkillName' is profile-specific to '$($matchedSkill.Profile)' and cannot be added to '$ProfileName'. To share it, promote it to core."
     }
 
-    $content = [System.IO.File]::ReadAllText($profilePath, [System.Text.Encoding]::UTF8)
-    $profileObj = $content | ConvertFrom-Json
-
-    $existingSkills = [System.Collections.Generic.List[string]]::new()
-    if ($profileObj.skills) {
-        foreach ($s in $profileObj.skills) { $existingSkills.Add($s) }
-    }
-
-    $existingTpSkills = [System.Collections.Generic.List[string]]::new()
-    if ($profileObj.thirdPartySkills) {
-        foreach ($s in $profileObj.thirdPartySkills) { $existingTpSkills.Add($s) }
-    }
-
-    if ($existingSkills.Contains($SkillName) -or $existingTpSkills.Contains($SkillName)) {
+    $alreadyInSkills = $null -ne ($existingSkills | Where-Object { [string]::Equals($_, $SkillName, [System.StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 1)
+    $alreadyInTp = $null -ne ($existingTpSkills | Where-Object { [string]::Equals($_, $SkillName, [System.StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 1)
+    if ($alreadyInSkills -or $alreadyInTp) {
         throw "Skill '$SkillName' is already declared in profile '$ProfileName'."
     }
 
@@ -1157,29 +1210,39 @@ function Remove-DevKitProfileSkill {
     }
 
     $content = [System.IO.File]::ReadAllText($profilePath, [System.Text.Encoding]::UTF8)
+    $null = Get-DevKitProfileTopLevelTokens -ProfilePath $profilePath -Content $content
     $profileObj = $content | ConvertFrom-Json
 
-    $existingSkills = [System.Collections.Generic.List[string]]::new()
-    if ($profileObj.skills) {
-        foreach ($s in $profileObj.skills) { $existingSkills.Add($s) }
-    }
-
-    $existingTpSkills = [System.Collections.Generic.List[string]]::new()
-    if ($profileObj.thirdPartySkills) {
-        foreach ($s in $profileObj.thirdPartySkills) { $existingTpSkills.Add($s) }
-    }
+    $existingSkills = Get-DevKitProfileSkillList -ProfilePath $profilePath -ProfileObj $profileObj -PropertyName "skills"
+    $existingTpSkills = Get-DevKitProfileSkillList -ProfilePath $profilePath -ProfileObj $profileObj -PropertyName "thirdPartySkills"
 
     $removedFrom = $null
-    if ($existingSkills.Contains($SkillName)) {
-        $existingSkills.Remove($SkillName) | Out-Null
+    $skillIndex = -1
+    for ($i = 0; $i -lt $existingSkills.Count; $i++) {
+        if ([string]::Equals($existingSkills[$i], $SkillName, [System.StringComparison]::OrdinalIgnoreCase)) {
+            $skillIndex = $i
+            break
+        }
+    }
+    if ($skillIndex -ge 0) {
+        $existingSkills.RemoveAt($skillIndex)
         $removedFrom = "skills"
     }
-    elseif ($existingTpSkills.Contains($SkillName)) {
-        $existingTpSkills.Remove($SkillName) | Out-Null
-        $removedFrom = "thirdPartySkills"
-    }
     else {
-        throw "Skill '$SkillName' is not declared in profile '$ProfileName'."
+        $tpIndex = -1
+        for ($i = 0; $i -lt $existingTpSkills.Count; $i++) {
+            if ([string]::Equals($existingTpSkills[$i], $SkillName, [System.StringComparison]::OrdinalIgnoreCase)) {
+                $tpIndex = $i
+                break
+            }
+        }
+        if ($tpIndex -ge 0) {
+            $existingTpSkills.RemoveAt($tpIndex)
+            $removedFrom = "thirdPartySkills"
+        }
+        else {
+            throw "Skill '$SkillName' is not declared in profile '$ProfileName'."
+        }
     }
 
     $declaration = if ($removedFrom -eq "skills") { $existingSkills.ToArray() } else { $existingTpSkills.ToArray() }
