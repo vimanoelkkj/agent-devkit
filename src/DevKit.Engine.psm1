@@ -400,6 +400,7 @@ function Test-DevKitSafeTargetPath {
         [string]$ProjectDir,
 
         [Parameter(Mandatory = $true)]
+        [AllowEmptyString()]
         [string]$RelativeTarget
     )
 
@@ -438,7 +439,7 @@ function Test-DevKitSafeTargetPath {
         throw "Path traversal detected: target '$RelativeTarget' escapes project root '$ProjectDir'."
     }
 
-    # Canonicalize and verify that any existing ancestor does not escape via link or junction
+    # Canonicalize and verify that any existing ancestor strictly below project root is not a reparse point or escaping link
     $existing = $combined
     while (-not [string]::IsNullOrWhiteSpace($existing) -and -not (Test-Path -LiteralPath $existing)) {
         $parent = Split-Path -Parent $existing
@@ -446,6 +447,16 @@ function Test-DevKitSafeTargetPath {
         $existing = $parent
     }
     if (-not [string]::IsNullOrWhiteSpace($existing) -and (Test-Path -LiteralPath $existing)) {
+        $ancestorCheck = $existing
+        while (-not [string]::IsNullOrWhiteSpace($ancestorCheck) -and $ancestorCheck.Length -gt $canonProject.Length) {
+            $ancItem = Get-Item -LiteralPath $ancestorCheck -Force -ErrorAction SilentlyContinue
+            if ($null -ne $ancItem -and ($ancItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+                throw "Path traversal detected: target '$RelativeTarget' traverses reparse point '$ancestorCheck'."
+            }
+            $parentAnc = Split-Path -Parent $ancestorCheck
+            if ($parentAnc -eq $ancestorCheck) { break }
+            $ancestorCheck = $parentAnc
+        }
         $canonExisting = (Resolve-DevKitCanonicalPath -Path $existing).TrimEnd('\', '/')
         $existingInRoot = $canonExisting.Equals($canonProject, [System.StringComparison]::OrdinalIgnoreCase) -or $canonExisting.StartsWith($canonProjWithSep, [System.StringComparison]::OrdinalIgnoreCase)
         if (-not $existingInRoot) {
@@ -1990,7 +2001,7 @@ function Get-DevKitProjectState {
     $hookTargets = [System.Collections.Generic.List[string]]::new()
 
     if ($null -ne $Manifest.targets) {
-        if ($Manifest.targets.skills) {
+        if ($null -ne $Manifest.targets.skills) {
             foreach ($t in $Manifest.targets.skills) { $skillTargets.Add($t) }
         }
         if ($Manifest.targets.hooks) {
@@ -2279,10 +2290,11 @@ function Get-DevKitProjectState {
                     }
                     if (-not $needFetch) {
                         foreach ($targetBase in $skillTargets) {
-                            $targetSkillDir = Join-Path $ProjectDir (Join-Path $targetBase $skillName)
+                            $null = Test-DevKitSafeTargetPath -ProjectDir $ProjectDir -RelativeTarget $targetBase
+                            $null = Test-DevKitSafeTargetPath -ProjectDir $ProjectDir -RelativeTarget "$targetBase/$skillName"
                             foreach ($prop in $lockSkill.files.PSObject.Properties) {
-                                $targetFile = Join-Path $targetSkillDir $prop.Name.Replace('/', '\')
-                                if (-not (Test-Path $targetFile -PathType Leaf)) {
+                                $targetFile = Test-DevKitSafeTargetPath -ProjectDir $ProjectDir -RelativeTarget "$targetBase/$skillName/$($prop.Name)"
+                                if (-not (Test-Path -LiteralPath $targetFile -PathType Leaf)) {
                                     $needFetch = $true
                                     break
                                 }
@@ -2348,11 +2360,13 @@ function Get-DevKitProjectState {
         }
 
         foreach ($targetBase in $skillTargets) {
-            $targetSkillDir = Join-Path $ProjectDir (Join-Path $targetBase $skillName)
+            $null = Test-DevKitSafeTargetPath -ProjectDir $ProjectDir -RelativeTarget $targetBase
+            $null = Test-DevKitSafeTargetPath -ProjectDir $ProjectDir -RelativeTarget "$targetBase/$skillName"
 
             foreach ($relFile in $resolved.files.Keys) {
                 $sourceHash = $resolved.files[$relFile].sha256
-                $targetFile = Join-Path $targetSkillDir $relFile.Replace('/', '\')
+                $relTarget = "$targetBase/$skillName/$relFile"
+                $targetFile = Test-DevKitSafeTargetPath -ProjectDir $ProjectDir -RelativeTarget $relTarget
                 $lockHash = $null
 
                 if ($null -ne $lockSkill -and $null -ne $lockSkill.files) {
