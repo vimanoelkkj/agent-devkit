@@ -1302,6 +1302,42 @@ function Test-DevKitPackageSecurity {
     }
 }
 
+function Remove-DevKitFetchDirectories {
+    param([string[]]$Paths)
+
+    function Remove-FetchTree([System.IO.FileSystemInfo]$Item) {
+        # Delete a reparse point itself without following it into another tree.
+        if ($Item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+            $Item.Delete()
+        }
+        elseif ($Item -is [System.IO.DirectoryInfo]) {
+            foreach ($child in $Item.EnumerateFileSystemInfos()) {
+                Remove-FetchTree $child
+            }
+            $Item.Delete()
+        }
+        else {
+            Remove-Item -LiteralPath $Item.FullName -Force -ErrorAction Stop
+        }
+    }
+
+    $tempRoot = [System.IO.Path]::GetFullPath([System.IO.Path]::GetTempPath()).TrimEnd('\', '/')
+    foreach ($path in $Paths) {
+        try {
+            $fullPath = [System.IO.Path]::GetFullPath($path)
+            if (-not (Test-DevKitSamePath ([System.IO.Path]::GetDirectoryName($fullPath)) $tempRoot) -or
+                [System.IO.Path]::GetFileName($fullPath) -notmatch '^devkit-tp-git-[a-f0-9]{32}$') {
+                throw "Refusing to remove an unrecognized fetch directory: '$path'."
+            }
+            $item = Get-Item -LiteralPath $fullPath -Force -ErrorAction SilentlyContinue
+            if ($null -ne $item) { Remove-FetchTree $item }
+        }
+        catch {
+            Write-Warning "Failed to clean up DevKit fetch directory '$path': $_" -WarningAction Continue
+        }
+    }
+}
+
 function Fetch-DevKitThirdParty {
     [CmdletBinding()]
     param(
@@ -1331,7 +1367,8 @@ function Fetch-DevKitThirdParty {
     $disallowed = if ($RegistryEntry.disallowedExtensions) { @($RegistryEntry.disallowedExtensions) } else { @(".exe", ".bat", ".cmd", ".ps1", ".sh", ".js", ".mjs", ".cjs", ".dll", ".so", ".dylib", ".py", ".rb") }
 
     $tempBase = Join-Path ([System.IO.Path]::GetTempPath()) "devkit-tp-git-$([Guid]::NewGuid().ToString('N'))"
-    New-Item -ItemType Directory -Path $tempBase -Force | Out-Null
+    $tempBase = (New-Item -ItemType Directory -Path $tempBase -ErrorAction Stop).FullName
+    $handedOff = $false
 
     try {
         $resolvedCommitSha = $ref
@@ -1340,7 +1377,7 @@ function Fetch-DevKitThirdParty {
             if (-not (Test-Path $MockDir -PathType Container)) {
                 throw "Specified mock directory not found: $MockDir"
             }
-            Copy-Item -Path "$MockDir\*" -Destination $tempBase -Recurse -Force
+            Copy-Item -Path "$MockDir\*" -Destination $tempBase -Recurse -Force -ErrorAction Stop
         }
         else {
             $remoteUrl = "https://github.com/$repo.git"
@@ -1429,6 +1466,7 @@ function Fetch-DevKitThirdParty {
             }
         }
 
+        $handedOff = $true
         return @{
             skillName     = $ComponentName
             source        = "third-party:github:$repo@$resolvedCommitSha"
@@ -1443,11 +1481,8 @@ function Fetch-DevKitThirdParty {
             isThirdParty  = $true
         }
     }
-    catch {
-        if (Test-Path $tempBase) {
-            Remove-Item -Path $tempBase -Recurse -Force -ErrorAction SilentlyContinue
-        }
-        throw
+    finally {
+        if (-not $handedOff) { Remove-DevKitFetchDirectories -Paths @($tempBase) }
     }
 }
 
@@ -1827,6 +1862,40 @@ function Test-DevKitProjectState {
         [string]$DevKitRoot
     )
 
+    $fetchDirectories = [System.Collections.Generic.List[string]]::new()
+    try {
+        $state = Get-DevKitProjectState @PSBoundParameters -FetchDirectories $fetchDirectories
+        # Direct callers historically own the source directories in returned rows.
+        foreach ($item in $state) {
+            if ($item.TempBase) { [void]$fetchDirectories.Remove($item.TempBase) }
+        }
+        return $state
+    }
+    finally {
+        Remove-DevKitFetchDirectories -Paths $fetchDirectories
+    }
+}
+
+function Get-DevKitProjectState {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$ProjectDir,
+
+        [Parameter(Mandatory = $true)]
+        [psobject]$Manifest,
+
+        [Parameter(Mandatory = $false)]
+        [psobject]$Lock,
+
+        [Parameter(Mandatory = $true)]
+        [string]$DevKitRoot,
+
+        [Parameter(Mandatory = $true)]
+        [AllowEmptyCollection()]
+        [System.Collections.Generic.List[string]]$FetchDirectories
+    )
+
     $results = [System.Collections.Generic.List[psobject]]::new()
     $profile = $Manifest.profile
 
@@ -1997,6 +2066,7 @@ function Test-DevKitProjectState {
 
                 if ($needFetch) {
                     $resolved = Fetch-DevKitThirdParty -ComponentName $skillName -RegistryEntry $tpEntry
+                    $FetchDirectories.Add($resolved.tempBase)
                 }
                 else {
                     $files = @{}
@@ -2627,7 +2697,7 @@ function Invoke-DevKitSync {
 
     $activeProfile = if (-not [string]::IsNullOrWhiteSpace($Profile)) { $Profile } else { $Manifest.profile }
     $lock = Get-DevKitLock -ProjectDir $ProjectDir -ProfileName $activeProfile -StateDir $StateDir -DevKitRoot $DevKitRoot -StateScope $StateScope
-    $state = Test-DevKitProjectState -ProjectDir $ProjectDir -Manifest $Manifest -Lock $lock -DevKitRoot $DevKitRoot
+    $fetchDirectories = [System.Collections.Generic.List[string]]::new()
 
     $syncedCount = 0
     $materializedCount = 0
@@ -2646,6 +2716,7 @@ function Invoke-DevKitSync {
     $guardAcquired = $false
 
     try {
+        $state = Get-DevKitProjectState -ProjectDir $ProjectDir -Manifest $Manifest -Lock $lock -DevKitRoot $DevKitRoot -FetchDirectories $fetchDirectories
         foreach ($item in $state) {
             switch ($item.Type) {
                 "hook" {
@@ -2791,24 +2862,18 @@ function Invoke-DevKitSync {
         }
     }
     finally {
-        if ($null -ne $guardStream) {
-            $guardStream.Close()
-            $guardStream.Dispose()
-            $guardStream = $null
-        }
-        if ($guardAcquired -and $null -ne $guardFile -and (Test-Path $guardFile)) {
-            Remove-Item -LiteralPath $guardFile -Force -ErrorAction SilentlyContinue
-        }
-
-        # Always clean up any temporary directories used during fetch
-        $cleanedBases = @{}
-        foreach ($item in $state) {
-            if ($item.TempBase -and (-not $cleanedBases.ContainsKey($item.TempBase))) {
-                $cleanedBases[$item.TempBase] = $true
-                if (Test-Path $item.TempBase) {
-                    Remove-Item -Path $item.TempBase -Recurse -Force -ErrorAction SilentlyContinue
-                }
+        try {
+            if ($null -ne $guardStream) {
+                $guardStream.Close()
+                $guardStream.Dispose()
+                $guardStream = $null
             }
+            if ($guardAcquired -and $null -ne $guardFile -and (Test-Path $guardFile)) {
+                Remove-Item -LiteralPath $guardFile -Force -ErrorAction SilentlyContinue
+            }
+        }
+        finally {
+            Remove-DevKitFetchDirectories -Paths $fetchDirectories
         }
     }
 
@@ -2867,15 +2932,21 @@ function Invoke-DevKitVerify {
 
     $activeProfile = if (-not [string]::IsNullOrWhiteSpace($Profile)) { $Profile } else { $Manifest.profile }
     $lock = Get-DevKitLock -ProjectDir $ProjectDir -ProfileName $activeProfile -StateDir $StateDir -DevKitRoot $DevKitRoot -StateScope $StateScope
-    $state = Test-DevKitProjectState -ProjectDir $ProjectDir -Manifest $Manifest -Lock $lock -DevKitRoot $DevKitRoot
+    $fetchDirectories = [System.Collections.Generic.List[string]]::new()
+    try {
+        $state = Get-DevKitProjectState -ProjectDir $ProjectDir -Manifest $Manifest -Lock $lock -DevKitRoot $DevKitRoot -FetchDirectories $fetchDirectories
 
-    $discrepancies = $state | Where-Object { $_.Status -ne "synced" }
+        $discrepancies = $state | Where-Object { $_.Status -ne "synced" }
 
-    return [PSCustomObject]@{
-        Verified      = ($discrepancies.Count -eq 0 -and $null -ne $lock)
-        TotalFiles    = $state.Count
-        Discrepancies = $discrepancies
-        State         = $state
+        return [PSCustomObject]@{
+            Verified      = ($discrepancies.Count -eq 0 -and $null -ne $lock)
+            TotalFiles    = $state.Count
+            Discrepancies = $discrepancies
+            State         = $state
+        }
+    }
+    finally {
+        Remove-DevKitFetchDirectories -Paths $fetchDirectories
     }
 }
 
