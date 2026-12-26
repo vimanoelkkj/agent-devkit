@@ -30,6 +30,9 @@ param(
     [switch]$DryRun,
 
     [Parameter(Mandatory = $false)]
+    [switch]$Offline,
+
+    [Parameter(Mandatory = $false)]
     [switch]$NoGitExclude,
 
     [Parameter(Mandatory = $false)]
@@ -78,6 +81,15 @@ else {
     $ProjectDir = (Resolve-Path $ProjectDir).Path
 }
 
+if ($Offline) {
+    if ($Command -notin @("sync", "verify")) {
+        throw "-Offline is supported only for sync and verify."
+    }
+    if ($Command -eq "sync" -and -not $DryRun) {
+        throw "-Offline requires -DryRun for sync."
+    }
+}
+
 if ($StateScope) {
     if ($Command -notin @("sync", "verify")) {
         throw "-StateScope is supported only for sync and verify."
@@ -104,7 +116,16 @@ if ($Command -in @("sync", "verify")) {
     if ($Profile) {
         Write-Host "Profile:     $Profile" -ForegroundColor DarkGray
     }
-    if ($StateScope) {
+    if ($Offline) {
+    if ($Command -notin @("sync", "verify")) {
+        throw "-Offline is supported only for sync and verify."
+    }
+    if ($Command -eq "sync" -and -not $DryRun) {
+        throw "-Offline requires -DryRun for sync."
+    }
+}
+
+if ($StateScope) {
         Write-Host "State Scope: $StateScope" -ForegroundColor DarkGray
     }
     if ($StateDir) {
@@ -346,22 +367,32 @@ switch ($Command) {
     }
 
     "verify" {
-        $result = Invoke-DevKitVerify -ProjectDir $ProjectDir -Profile $Profile -StateDir $StateDir -Manifest $explicitManifest -DevKitRoot $devKitRoot -StateScope $StateScope
+        $result = Invoke-DevKitVerify -ProjectDir $ProjectDir -Profile $Profile -StateDir $StateDir -Manifest $explicitManifest -DevKitRoot $devKitRoot -StateScope $StateScope -Offline:$Offline
         Write-Host "Total Managed Targets: $($result.TotalFiles)"
 
         if ($result.Verified) {
-            Write-Host "`nSUCCESS: All managed components are strictly synchronized." -ForegroundColor Green
+            if ($Offline) {
+                Write-Host "`nSUCCESS (OFFLINE): Local integrity verified against lock. Remote verification was NOT executed." -ForegroundColor Green
+            }
+            else {
+                Write-Host "`nSUCCESS: All managed components are strictly synchronized." -ForegroundColor Green
+            }
             exit 0
         }
         else {
-            Write-Host "`nDISCREPANCIES FOUND ($($result.Discrepancies.Count)):" -ForegroundColor Yellow
+            if ($Offline) {
+                Write-Host "`nDISCREPANCIES / INCOMPLETE OFFLINE EVIDENCE ($($result.Discrepancies.Count)):" -ForegroundColor Yellow
+            }
+            else {
+                Write-Host "`nDISCREPANCIES FOUND ($($result.Discrepancies.Count)):" -ForegroundColor Yellow
+            }
             $result.Discrepancies | Format-Table Type, Component, Status, Target, Description -AutoSize
             exit 1
         }
     }
 
     "sync" {
-        $result = Invoke-DevKitSync -ProjectDir $ProjectDir -Profile $Profile -StateDir $StateDir -Manifest $explicitManifest -DryRun:$DryRun -NoGitExclude:$NoGitExclude -DevKitRoot $devKitRoot -StateScope $StateScope
+        $result = Invoke-DevKitSync -ProjectDir $ProjectDir -Profile $Profile -StateDir $StateDir -Manifest $explicitManifest -DryRun:$DryRun -Offline:$Offline -NoGitExclude:$NoGitExclude -DevKitRoot $devKitRoot -StateScope $StateScope
 
         Write-Host "Execution Summary:"
         Write-Host "  Total Files Evaluated: $($result.TotalFiles)"
@@ -369,13 +400,24 @@ switch ($Command) {
         Write-Host "  Materialized / Copied: $($result.Materialized)" -ForegroundColor Cyan
         Write-Host "  Missing Detected:      $($result.Missing)" -ForegroundColor $(if ($result.Missing -gt 0) { 'Yellow' } else { 'DarkGray' })
         Write-Host "  Blocked / Warnings:    $($result.Blocked)" -ForegroundColor $(if ($result.Blocked -gt 0) { 'Red' } else { 'DarkGray' })
+        if ($Offline) {
+            Write-Host "  Incomplete Evidence:   $($result.Incomplete)" -ForegroundColor $(if ($result.Incomplete -gt 0) { 'Yellow' } else { 'DarkGray' })
+            Write-Host "  Remote Verification:   not_executed" -ForegroundColor DarkGray
+        }
 
         if ($result.State.Count -gt 0) {
             Write-Host "`nDetailed Status:"
             $result.State | Format-Table Type, Component, Status, Target -AutoSize
         }
 
-        if ($DryRun) {
+        if ($DryRun -and $Offline) {
+            if ($result.Blocked -gt 0) {
+                Write-Host "`n[DRY-RUN][OFFLINE] Incomplete or blocked items detected. No files were modified and remote verification was not executed." -ForegroundColor Yellow
+                exit 2
+            }
+            Write-Host "`n[DRY-RUN][OFFLINE] No files were modified. Remote verification was not executed." -ForegroundColor Magenta
+        }
+        elseif ($DryRun) {
             Write-Host "`n[DRY-RUN] No files were modified in the target project." -ForegroundColor Magenta
         }
         elseif ($result.Blocked -gt 0) {

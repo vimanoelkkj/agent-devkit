@@ -79,6 +79,54 @@ agent-devkit/
 
 ## CLI Usage
 
+### Windows PowerShell — Strict Offline Mode (`-Offline`)
+
+The Windows PowerShell CLI (`bin/agent-devkit.ps1`) and engine
+(`src/DevKit.Engine.psm1`) support a strict read-only offline mode for
+verification and sync simulation:
+
+```powershell
+pwsh bin/agent-devkit.ps1 verify -Profile rp-doces -ProjectDir C:\path\to\project -Offline
+pwsh bin/agent-devkit.ps1 sync -Profile rp-doces -ProjectDir C:\path\to\project -DryRun -Offline
+```
+
+`sync -Offline` without `-DryRun` is explicitly rejected before any read or
+write side effects.
+
+Guarantees when `-Offline` is set:
+- Zero network access, zero Git fetch/clone, and zero temporary directories.
+- Zero writes to consumer projects, the DevKit repository, locks, manifests,
+  excludes, or persistent state.
+- No external script execution and no automatic registry/lock updates.
+
+Local integrity vs. remote verification:
+- Internal resources (core/profile skills, hooks, instructions, rules, agents,
+  configs, overlays) are verified locally by SHA-256.
+- Third-party skills are verified only when a valid lock entry exists with
+  matching provenance metadata (`repo`, `ref`, `subpath`, `policy`) and
+  complete file hashes; remote authenticity is never claimed (`RemoteVerified =
+  $false`, `RemoteVerification = "not_executed"`).
+- Missing or invalid lockfiles, missing provenance metadata, or missing file
+  hashes are reported as `insufficient_evidence`.
+- Divergences between lock provenance and `registry/third-party.json` are
+  reported as `provenance_mismatch` without reusing stale evidence.
+
+Exit codes:
+- `verify -Offline`: `0` when local integrity is completely satisfied
+  (remote verification was not executed); `1` on discrepancies, missing files,
+  `insufficient_evidence`, or `provenance_mismatch`.
+- `sync -DryRun -Offline`: `0` when all evaluable items are clean and no
+  evidence is missing/divergent; `2` when blocked or incomplete items are
+  detected.
+
+Commands without `-Offline` (`verify`, `sync`, `sync -DryRun`) keep their
+existing online/fetch behavior.
+
+Platform/engine support: `-Offline` is implemented in the Windows PowerShell
+engine only. The Linux / Node.js engine (`bin/agent-devkit.mjs`) does not
+implement third-party fetching or the `--offline` flag (it rejects non-empty
+third-party declarations explicitly).
+
 ### Linux (Bash + Node.js 24)
 
 The independent `bin/agent-devkit.mjs` CLI requires Node.js 24+ and Git on

@@ -1925,7 +1925,10 @@ function Test-DevKitProjectState {
         [psobject]$Lock,
 
         [Parameter(Mandatory = $true)]
-        [string]$DevKitRoot
+        [string]$DevKitRoot,
+
+        [Parameter(Mandatory = $false)]
+        [switch]$Offline
     )
 
     $fetchDirectories = [System.Collections.Generic.List[string]]::new()
@@ -1959,7 +1962,13 @@ function Get-DevKitProjectState {
 
         [Parameter(Mandatory = $true)]
         [AllowEmptyCollection()]
-        [System.Collections.Generic.List[string]]$FetchDirectories
+        [System.Collections.Generic.List[string]]$FetchDirectories,
+
+        [Parameter(Mandatory = $false)]
+        [switch]$Offline,
+
+        [Parameter(Mandatory = $false)]
+        [bool]$LockInvalid = $false
     )
 
     $results = [System.Collections.Generic.List[psobject]]::new()
@@ -2114,33 +2123,128 @@ function Get-DevKitProjectState {
                     $lockSkill = $Lock.skills.$skillName
                 }
 
-                # Check if all target files already exist and match lock hashes
-                $needFetch = ($null -eq $lockSkill -or $null -eq $lockSkill.files)
-                if (-not $needFetch) {
-                    foreach ($targetBase in $skillTargets) {
-                        $targetSkillDir = Join-Path $ProjectDir (Join-Path $targetBase $skillName)
-                        foreach ($prop in $lockSkill.files.PSObject.Properties) {
-                            $targetFile = Join-Path $targetSkillDir $prop.Name.Replace('/', '\')
-                            if (-not (Test-Path $targetFile -PathType Leaf)) {
-                                $needFetch = $true
-                                break
+                if ($Offline) {
+                    $offlineIssue = $null
+                    $offlineStatus = $null
+                    if ($LockInvalid) {
+                        $offlineStatus = "insufficient_evidence"
+                        $offlineIssue = "Lockfile is invalid JSON; cannot verify third-party skill '$skillName' offline (remote verification not executed)"
+                    }
+                    elseif ($null -eq $lockSkill) {
+                        $offlineStatus = "insufficient_evidence"
+                        $offlineIssue = "No lock entry for third-party skill '$skillName'; cannot determine expected state offline (remote verification not executed)"
+                    }
+                    else {
+                        $expectedRepo = [string]$tpEntry.repo
+                        $expectedRef = [string]$tpEntry.ref
+                        $expectedSubpath = ([string]$tpEntry.subpath).Replace('\', '/')
+                        $expectedPolicy = if ($tpEntry.policy) { [string]$tpEntry.policy } else { "data-only" }
+
+                        $missingProv = [System.Collections.Generic.List[string]]::new()
+                        if ([string]::IsNullOrWhiteSpace([string]$lockSkill.repo)) { $missingProv.Add("repo") }
+                        if ([string]::IsNullOrWhiteSpace([string]$lockSkill.ref)) { $missingProv.Add("ref") }
+                        if ([string]::IsNullOrWhiteSpace([string]$lockSkill.subpath)) { $missingProv.Add("subpath") }
+                        if ([string]::IsNullOrWhiteSpace([string]$lockSkill.policy)) { $missingProv.Add("policy") }
+
+                        if ($missingProv.Count -gt 0) {
+                            $offlineStatus = "insufficient_evidence"
+                            $offlineIssue = "Lock entry for '$skillName' is missing provenance metadata ($($missingProv -join ', ')); cannot verify offline (remote verification not executed)"
+                        }
+                        else {
+                            $lockRepo = [string]$lockSkill.repo
+                            $lockRef = [string]$lockSkill.ref
+                            $lockSubpath = ([string]$lockSkill.subpath).Replace('\', '/')
+                            $lockPolicy = [string]$lockSkill.policy
+
+                            $mismatches = [System.Collections.Generic.List[string]]::new()
+                            if (-not [string]::Equals($lockRepo, $expectedRepo, [System.StringComparison]::OrdinalIgnoreCase)) {
+                                $mismatches.Add("repo (lock='$lockRepo', registry='$expectedRepo')")
+                            }
+                            if (-not [string]::Equals($lockRef, $expectedRef, [System.StringComparison]::OrdinalIgnoreCase)) {
+                                $mismatches.Add("ref (lock='$lockRef', registry='$expectedRef')")
+                            }
+                            if (-not [string]::Equals($lockSubpath, $expectedSubpath, [System.StringComparison]::Ordinal)) {
+                                $mismatches.Add("subpath (lock='$lockSubpath', registry='$expectedSubpath')")
+                            }
+                            if (-not [string]::Equals($lockPolicy, $expectedPolicy, [System.StringComparison]::Ordinal)) {
+                                $mismatches.Add("policy (lock='$lockPolicy', registry='$expectedPolicy')")
+                            }
+
+                            if ($mismatches.Count -gt 0) {
+                                $offlineStatus = "provenance_mismatch"
+                                $offlineIssue = "Provenance mismatch for '$skillName' between lock and registry: $($mismatches -join '; ') (remote verification not executed)"
+                            }
+                            elseif ($null -eq $lockSkill.files -or $lockSkill.files -isnot [psobject] -or @($lockSkill.files.PSObject.Properties).Count -eq 0) {
+                                $offlineStatus = "insufficient_evidence"
+                                $offlineIssue = "Lock entry for '$skillName' has no file hashes; cannot verify offline (remote verification not executed)"
                             }
                         }
-                        if ($needFetch) { break }
                     }
-                }
 
-                if ($needFetch) {
-                    $resolved = Fetch-DevKitThirdParty -ComponentName $skillName -RegistryEntry $tpEntry
-                    $FetchDirectories.Add($resolved.tempBase)
-                }
-                else {
+                    if ($null -ne $offlineStatus) {
+                        $results.Add([PSCustomObject]@{
+                            Type         = "skill"
+                            Component    = $skillName
+                            Skill        = $skillName
+                            File         = "*"
+                            Target       = "*"
+                            TargetPath   = $null
+                            Source       = "third-party:github:$($tpEntry.repo)@$($tpEntry.ref)"
+                            SourcePath   = $null
+                            Status       = $offlineStatus
+                            SourceHash   = $null
+                            LockHash     = $null
+                            TargetHash   = $null
+                            Description  = $offlineIssue
+                            IsThirdParty = $true
+                            Repo         = $tpEntry.repo
+                            Ref          = $tpEntry.ref
+                            Subpath      = $tpEntry.subpath
+                            Policy       = if ($tpEntry.policy) { $tpEntry.policy } else { "data-only" }
+                            License      = $tpEntry.license
+                            TempBase     = $null
+                        })
+                        continue
+                    }
+
                     $files = @{}
+                    $missingHash = $false
                     foreach ($prop in $lockSkill.files.PSObject.Properties) {
+                        $entryHash = if ($null -ne $prop.Value) { [string]$prop.Value.sha256 } else { "" }
+                        if ([string]::IsNullOrWhiteSpace($entryHash)) {
+                            $missingHash = $true
+                            break
+                        }
                         $files[$prop.Name] = @{
-                            sha256 = $prop.Value.sha256
+                            sha256 = $entryHash
                         }
                     }
+                    if ($missingHash) {
+                        $results.Add([PSCustomObject]@{
+                            Type         = "skill"
+                            Component    = $skillName
+                            Skill        = $skillName
+                            File         = "*"
+                            Target       = "*"
+                            TargetPath   = $null
+                            Source       = "third-party:github:$($tpEntry.repo)@$($tpEntry.ref)"
+                            SourcePath   = $null
+                            Status       = "insufficient_evidence"
+                            SourceHash   = $null
+                            LockHash     = $null
+                            TargetHash   = $null
+                            Description  = "Lock entry for '$skillName' is missing SHA-256 hash for one or more files (remote verification not executed)"
+                            IsThirdParty = $true
+                            Repo         = $tpEntry.repo
+                            Ref          = $tpEntry.ref
+                            Subpath      = $tpEntry.subpath
+                            Policy       = if ($tpEntry.policy) { $tpEntry.policy } else { "data-only" }
+                            License      = $tpEntry.license
+                            TempBase     = $null
+                        })
+                        continue
+                    }
+
                     $resolved = @{
                         skillName    = $skillName
                         source       = $lockSkill.source
@@ -2153,6 +2257,49 @@ function Get-DevKitProjectState {
                         sourceDir    = $null
                         tempBase     = $null
                         isThirdParty = $true
+                    }
+                }
+                else {
+                    # Check if all target files already exist and match lock hashes
+                    $needFetch = ($null -eq $lockSkill -or $null -eq $lockSkill.files)
+                    if (-not $needFetch) {
+                        foreach ($targetBase in $skillTargets) {
+                            $targetSkillDir = Join-Path $ProjectDir (Join-Path $targetBase $skillName)
+                            foreach ($prop in $lockSkill.files.PSObject.Properties) {
+                                $targetFile = Join-Path $targetSkillDir $prop.Name.Replace('/', '\')
+                                if (-not (Test-Path $targetFile -PathType Leaf)) {
+                                    $needFetch = $true
+                                    break
+                                }
+                            }
+                            if ($needFetch) { break }
+                        }
+                    }
+
+                    if ($needFetch) {
+                        $resolved = Fetch-DevKitThirdParty -ComponentName $skillName -RegistryEntry $tpEntry
+                        $FetchDirectories.Add($resolved.tempBase)
+                    }
+                    else {
+                        $files = @{}
+                        foreach ($prop in $lockSkill.files.PSObject.Properties) {
+                            $files[$prop.Name] = @{
+                                sha256 = $prop.Value.sha256
+                            }
+                        }
+                        $resolved = @{
+                            skillName    = $skillName
+                            source       = $lockSkill.source
+                            repo         = $lockSkill.repo
+                            ref          = $lockSkill.ref
+                            subpath      = $lockSkill.subpath
+                            policy       = $lockSkill.policy
+                            license      = $lockSkill.license
+                            files        = $files
+                            sourceDir    = $null
+                            tempBase     = $null
+                            isThirdParty = $true
+                        }
                     }
                 }
             }
@@ -2208,7 +2355,7 @@ function Get-DevKitProjectState {
 
                 if (-not $targetExists) {
                     $status = "missing"
-                    $description = "File does not exist in target"
+                    $description = if ($Offline -and $resolved.isThirdParty) { "File does not exist in target (offline; remote verification not executed)" } else { "File does not exist in target" }
                 }
                 elseif ($null -eq $lockHash) {
                     if ($targetHash -eq $sourceHash) {
@@ -2226,7 +2373,11 @@ function Get-DevKitProjectState {
 
                     if ($targetMatchesLock -and $sourceMatchesLock) {
                         $status = "synced"
-                        $description = "File matches lock and source exactly"
+                        $description = if ($Offline -and $resolved.isThirdParty) {
+                            "Local integrity verified against lock (remote verification not executed)"
+                        } else {
+                            "File matches lock and source exactly"
+                        }
                     }
                     elseif ($targetMatchesLock -and (-not $sourceMatchesLock)) {
                         $status = "update_available"
@@ -2234,7 +2385,11 @@ function Get-DevKitProjectState {
                     }
                     elseif ((-not $targetMatchesLock) -and $sourceMatchesLock) {
                         $status = "modified"
-                        $description = "Local target file modified; source unchanged"
+                        $description = if ($Offline -and $resolved.isThirdParty) {
+                            "Local target file modified relative to lock (offline; remote verification not executed)"
+                        } else {
+                            "Local target file modified; source unchanged"
+                        }
                     }
                     else {
                         $status = "conflict"
@@ -2729,6 +2884,9 @@ function Invoke-DevKitSync {
         [switch]$DryRun,
 
         [Parameter(Mandatory = $false)]
+        [switch]$Offline,
+
+        [Parameter(Mandatory = $false)]
         [switch]$NoGitExclude,
 
         [Parameter(Mandatory = $false)]
@@ -2740,6 +2898,10 @@ function Invoke-DevKitSync {
         [Parameter(Mandatory = $false)]
         [string]$StateScope = $null
     )
+
+    if ($Offline -and -not $DryRun) {
+        throw "-Offline requires -DryRun for sync."
+    }
 
     if ($StateScope) {
         if ($StateScope -ne "checkout") {
@@ -2762,13 +2924,26 @@ function Invoke-DevKitSync {
     }
 
     $activeProfile = if (-not [string]::IsNullOrWhiteSpace($Profile)) { $Profile } else { $Manifest.profile }
-    $lock = Get-DevKitLock -ProjectDir $ProjectDir -ProfileName $activeProfile -StateDir $StateDir -DevKitRoot $DevKitRoot -StateScope $StateScope
+    $lockInvalid = $false
+    try {
+        $lock = Get-DevKitLock -ProjectDir $ProjectDir -ProfileName $activeProfile -StateDir $StateDir -DevKitRoot $DevKitRoot -StateScope $StateScope
+    }
+    catch {
+        if ($Offline -and $_.Exception.Message -notlike "*Checkout state binding mismatch*") {
+            $lock = $null
+            $lockInvalid = $true
+        }
+        else {
+            throw
+        }
+    }
     $fetchDirectories = [System.Collections.Generic.List[string]]::new()
 
     $syncedCount = 0
     $materializedCount = 0
     $blockedCount = 0
     $missingCount = 0
+    $incompleteCount = 0
 
     $newLockSkills = @{}
     $newLockHooks = @{}
@@ -2782,7 +2957,7 @@ function Invoke-DevKitSync {
     $guardAcquired = $false
 
     try {
-        $state = Get-DevKitProjectState -ProjectDir $ProjectDir -Manifest $Manifest -Lock $lock -DevKitRoot $DevKitRoot -FetchDirectories $fetchDirectories
+        $state = Get-DevKitProjectState -ProjectDir $ProjectDir -Manifest $Manifest -Lock $lock -DevKitRoot $DevKitRoot -FetchDirectories $fetchDirectories -Offline:$Offline -LockInvalid:$lockInvalid
         foreach ($item in $state) {
             switch ($item.Type) {
                 "hook" {
@@ -2890,7 +3065,18 @@ function Invoke-DevKitSync {
                 }
                 "unresolved" {
                     $blockedCount++
+                    $incompleteCount++
                     Write-Error "Cannot resolve component: $($item.Component)"
+                }
+                "insufficient_evidence" {
+                    $blockedCount++
+                    $incompleteCount++
+                    Write-Warning "Insufficient offline evidence: $($item.Description)"
+                }
+                "provenance_mismatch" {
+                    $blockedCount++
+                    $incompleteCount++
+                    Write-Warning "Offline provenance mismatch: $($item.Description)"
                 }
             }
         }
@@ -2944,13 +3130,16 @@ function Invoke-DevKitSync {
     }
 
     return [PSCustomObject]@{
-        DryRun       = [bool]$DryRun
-        TotalFiles   = $state.Count
-        Synced       = $syncedCount
-        Materialized = $materializedCount
-        Missing      = $missingCount
-        Blocked      = $blockedCount
-        State        = $state
+        DryRun             = [bool]$DryRun
+        Offline            = [bool]$Offline
+        RemoteVerification = if ($Offline) { "not_executed" } else { "standard" }
+        TotalFiles         = $state.Count
+        Synced             = $syncedCount
+        Materialized       = $materializedCount
+        Missing            = $missingCount
+        Blocked            = $blockedCount
+        Incomplete         = $incompleteCount
+        State              = $state
     }
 }
 
@@ -2973,7 +3162,10 @@ function Invoke-DevKitVerify {
         [string]$DevKitRoot,
 
         [Parameter(Mandatory = $false)]
-        [string]$StateScope = $null
+        [string]$StateScope = $null,
+
+        [Parameter(Mandatory = $false)]
+        [switch]$Offline
     )
 
     if ($StateScope) {
@@ -2997,18 +3189,36 @@ function Invoke-DevKitVerify {
     }
 
     $activeProfile = if (-not [string]::IsNullOrWhiteSpace($Profile)) { $Profile } else { $Manifest.profile }
-    $lock = Get-DevKitLock -ProjectDir $ProjectDir -ProfileName $activeProfile -StateDir $StateDir -DevKitRoot $DevKitRoot -StateScope $StateScope
+    $lockInvalid = $false
+    try {
+        $lock = Get-DevKitLock -ProjectDir $ProjectDir -ProfileName $activeProfile -StateDir $StateDir -DevKitRoot $DevKitRoot -StateScope $StateScope
+    }
+    catch {
+        if ($Offline -and $_.Exception.Message -notlike "*Checkout state binding mismatch*") {
+            $lock = $null
+            $lockInvalid = $true
+        }
+        else {
+            throw
+        }
+    }
     $fetchDirectories = [System.Collections.Generic.List[string]]::new()
     try {
-        $state = Get-DevKitProjectState -ProjectDir $ProjectDir -Manifest $Manifest -Lock $lock -DevKitRoot $DevKitRoot -FetchDirectories $fetchDirectories
+        $state = Get-DevKitProjectState -ProjectDir $ProjectDir -Manifest $Manifest -Lock $lock -DevKitRoot $DevKitRoot -FetchDirectories $fetchDirectories -Offline:$Offline -LockInvalid:$lockInvalid
 
-        $discrepancies = $state | Where-Object { $_.Status -ne "synced" }
+        $discrepancies = @($state | Where-Object { $_.Status -ne "synced" })
+        $incomplete = @($state | Where-Object { $_.Status -in @("insufficient_evidence", "provenance_mismatch", "unresolved") })
+        $verified = ($discrepancies.Count -eq 0 -and $null -ne $lock -and -not $lockInvalid)
 
         return [PSCustomObject]@{
-            Verified      = ($discrepancies.Count -eq 0 -and $null -ne $lock)
-            TotalFiles    = $state.Count
-            Discrepancies = $discrepancies
-            State         = $state
+            Verified               = $verified
+            Offline                = [bool]$Offline
+            RemoteVerified         = $false
+            LocalIntegrityVerified = $verified
+            IncompleteCount        = $incomplete.Count
+            TotalFiles             = $state.Count
+            Discrepancies          = $discrepancies
+            State                  = $state
         }
     }
     finally {
