@@ -290,7 +290,7 @@ finally {
 Write-Host "`nTest 10: Negative fetch / download failure & Atomicity" -ForegroundColor Yellow
 $mockBadRepoEntry = [PSCustomObject]@{
     repo                 = "non-existent-user-xyz12345/non-existent-repo-abc67890"
-    ref                  = "main"
+    ref                  = ("0" * 40)
     subpath              = "skills/mock"
     policy               = "data-only"
     allowedExtensions    = @(".md")
@@ -309,7 +309,7 @@ Set-Content -Path (Join-Path $mockBadPkgDir "skills\bad-skill\exploit.exe") -Val
 
 $mockBadEntry = [PSCustomObject]@{
     repo                 = "mock/bad-pkg"
-    ref                  = "main"
+    ref                  = ("a" * 40)
     subpath              = "skills/bad-skill"
     policy               = "data-only"
     allowedExtensions    = @(".md")

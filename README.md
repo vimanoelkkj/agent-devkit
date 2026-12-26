@@ -127,6 +127,29 @@ engine only. The Linux / Node.js engine (`bin/agent-devkit.mjs`) does not
 implement third-party fetching or the `--offline` flag (it rejects non-empty
 third-party declarations explicitly).
 
+### Windows PowerShell — Immutable Third-Party References
+
+All third-party component references (`ref`) in the Windows PowerShell engine
+must be an exact 40-character hexadecimal Git commit SHA-1
+(`\A[0-9a-fA-F]{40}\z`). This contract is enforced at both resolution
+(`Resolve-DevKitThirdParty`) and direct acquisition (`Fetch-DevKitThirdParty`),
+before creating any temporary directory or invoking Git.
+
+- Branches, tags, `HEAD`, short SHAs, symbolic refs, revision expressions,
+  empty/null values, and whitespace/newlines are explicitly rejected.
+- Mutable tag fetch fallbacks are removed. After fetching, the engine verifies
+  that the object is a Git `commit` (`git cat-file -t`) and that `git rev-parse
+  HEAD` matches the requested SHA-40 (normalized to lowercase hex).
+- Custom registries and legacy lockfiles with mutable or mismatched references
+  fail explicitly without automatic migration. Conventional lock reuse requires
+  the lock `ref` to match the registry `ref`.
+- Immutable commit references pin source history; they do **not** guarantee the
+  absolute safety or trustworthiness of imported content (the `data-only`
+  policy and extension/reparse-point checks remain mandatory).
+- Git SHA-256 object format is not supported in this phase. The Linux / Node.js
+  engine does not support third-party fetching and rejects non-empty
+  third-party declarations.
+
 ### Linux (Bash + Node.js 24)
 
 The independent `bin/agent-devkit.mjs` CLI requires Node.js 24+ and Git on

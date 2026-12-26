@@ -1257,6 +1257,17 @@ function Remove-DevKitProfileSkill {
     }
 }
 
+function Assert-DevKitImmutableRef {
+    param(
+        [AllowNull()][string]$Ref,
+        [Parameter(Mandatory = $true)][string]$ComponentName
+    )
+
+    if ([string]::IsNullOrEmpty($Ref) -or $Ref -cnotmatch '\A[0-9a-fA-F]{40}\z') {
+        throw "Invalid immutable ref '$Ref' for third-party component '$ComponentName'. Third-party references must be an exact 40-character hexadecimal Git commit SHA-1."
+    }
+}
+
 function Resolve-DevKitThirdParty {
     [CmdletBinding()]
     param(
@@ -1287,10 +1298,8 @@ function Resolve-DevKitThirdParty {
         throw "Invalid repository format '$($entry.repo)' in third-party entry '$ComponentName'."
     }
 
-    # Validate ref
-    if ([string]::IsNullOrWhiteSpace($entry.ref) -or $entry.ref -notmatch '^[a-zA-Z0-9_.-]+$') {
-        throw "Invalid ref '$($entry.ref)' in third-party entry '$ComponentName'."
-    }
+    # Validate immutable SHA-40 commit reference
+    Assert-DevKitImmutableRef -Ref $entry.ref -ComponentName $ComponentName
 
     # Validate subpath
     if ([string]::IsNullOrWhiteSpace($entry.subpath)) {
@@ -1417,6 +1426,17 @@ function Fetch-DevKitThirdParty {
         [string]$MockDir = $null
     )
 
+    $repo = $RegistryEntry.repo
+    $ref = $RegistryEntry.ref
+    $subpath = $RegistryEntry.subpath
+    $policy = if ($RegistryEntry.policy) { $RegistryEntry.policy } else { "data-only" }
+    $allowed = if ($RegistryEntry.allowedExtensions) { @($RegistryEntry.allowedExtensions) } else { @(".md", ".txt", ".json", ".yaml", ".yml") }
+    $disallowed = if ($RegistryEntry.disallowedExtensions) { @($RegistryEntry.disallowedExtensions) } else { @(".exe", ".bat", ".cmd", ".ps1", ".sh", ".js", ".mjs", ".cjs", ".dll", ".so", ".dylib", ".py", ".rb") }
+
+    # Defense in depth: reject mutable/invalid refs before checking git or creating temp directories.
+    Assert-DevKitImmutableRef -Ref $ref -ComponentName $ComponentName
+    $expectedCommitSha = $ref.ToLowerInvariant()
+
     $gitCmd = Get-Command "git" -ErrorAction SilentlyContinue
     if ($null -eq $gitCmd) {
         $gitCmd = Get-Command "git.exe" -ErrorAction SilentlyContinue
@@ -1425,19 +1445,12 @@ function Fetch-DevKitThirdParty {
         throw "git is required for third-party component acquisition, but was not found in PATH."
     }
 
-    $repo = $RegistryEntry.repo
-    $ref = $RegistryEntry.ref
-    $subpath = $RegistryEntry.subpath
-    $policy = if ($RegistryEntry.policy) { $RegistryEntry.policy } else { "data-only" }
-    $allowed = if ($RegistryEntry.allowedExtensions) { @($RegistryEntry.allowedExtensions) } else { @(".md", ".txt", ".json", ".yaml", ".yml") }
-    $disallowed = if ($RegistryEntry.disallowedExtensions) { @($RegistryEntry.disallowedExtensions) } else { @(".exe", ".bat", ".cmd", ".ps1", ".sh", ".js", ".mjs", ".cjs", ".dll", ".so", ".dylib", ".py", ".rb") }
-
     $tempBase = Join-Path ([System.IO.Path]::GetTempPath()) "devkit-tp-git-$([Guid]::NewGuid().ToString('N'))"
     $tempBase = (New-Item -ItemType Directory -Path $tempBase -ErrorAction Stop).FullName
     $handedOff = $false
 
     try {
-        $resolvedCommitSha = $ref
+        $resolvedCommitSha = $expectedCommitSha
 
         if (-not [string]::IsNullOrWhiteSpace($MockDir)) {
             if (-not (Test-Path $MockDir -PathType Container)) {
@@ -1463,34 +1476,33 @@ function Fetch-DevKitThirdParty {
                     throw "Failed to configure git remote for '$ComponentName': $remoteOut"
                 }
 
-                # 3. Fetch shallow commit without running hooks
-                $fetchOut = (& $gitCmd.Source -c "core.hooksPath=" -C $tempBase fetch --depth 1 origin $ref 2>&1) | Out-String
+                # 3. Fetch exact shallow commit without running hooks or mutable tag fallbacks
+                $fetchOut = (& $gitCmd.Source -c "core.hooksPath=" -C $tempBase fetch --depth 1 origin $expectedCommitSha 2>&1) | Out-String
                 if ($LASTEXITCODE -ne 0) {
-                    # Fallback: fetch tag
-                    $fetchOut = (& $gitCmd.Source -c "core.hooksPath=" -C $tempBase fetch --depth 1 origin "+refs/tags/$ref:refs/tags/$ref" 2>&1) | Out-String
-                    if ($LASTEXITCODE -ne 0) {
-                        throw "Failed to fetch ref '$ref' from '$remoteUrl' for '$ComponentName': $fetchOut"
-                    }
+                    throw "Failed to fetch ref '$ref' from '$remoteUrl' for '$ComponentName': $fetchOut"
                 }
 
-                # 4. Checkout detached HEAD without running hooks
-                $checkoutOut = (& $gitCmd.Source -c "core.hooksPath=" -c "advice.detachedHead=false" -C $tempBase checkout --force $ref 2>&1) | Out-String
+                # 4. Ensure fetched object is a commit (reject tags/trees/blobs)
+                $typeOut = (& $gitCmd.Source -c "core.hooksPath=" -C $tempBase cat-file -t $expectedCommitSha 2>&1) | Out-String
+                $objectType = $typeOut.Trim()
+                if ($LASTEXITCODE -ne 0 -or $objectType -cne "commit") {
+                    throw "Fetched object for '$ComponentName' at ref '$ref' is not a commit (type='$objectType')."
+                }
+
+                # 5. Checkout detached HEAD without running hooks
+                $checkoutOut = (& $gitCmd.Source -c "core.hooksPath=" -c "advice.detachedHead=false" -C $tempBase checkout --force $expectedCommitSha 2>&1) | Out-String
                 if ($LASTEXITCODE -ne 0) {
                     throw "Failed to checkout ref '$ref' for '$ComponentName': $checkoutOut"
                 }
 
-                # 5. Mandatory validation: git rev-parse HEAD
+                # 6. Mandatory validation: git rev-parse HEAD must match requested SHA-40 exactly
                 $headOut = (& $gitCmd.Source -c "core.hooksPath=" -C $tempBase rev-parse HEAD 2>&1) | Out-String
                 if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($headOut)) {
                     throw "Failed to resolve HEAD commit SHA for '$ComponentName': $headOut"
                 }
                 $resolvedCommitSha = $headOut.Trim().ToLowerInvariant()
-
-                # If $ref is a full 40-character commit SHA, verify exact match
-                if ($ref -match '^[a-fA-F0-9]{40}$') {
-                    if ($resolvedCommitSha -ne $ref.ToLowerInvariant()) {
-                        throw "Commit SHA verification failed for '$ComponentName': expected '$ref', resolved '$resolvedCommitSha'"
-                    }
+                if ($resolvedCommitSha -cne $expectedCommitSha) {
+                    throw "Commit SHA verification failed for '$ComponentName': expected '$expectedCommitSha', resolved '$resolvedCommitSha'"
                 }
             }
             finally {
@@ -2260,8 +2272,11 @@ function Get-DevKitProjectState {
                     }
                 }
                 else {
-                    # Check if all target files already exist and match lock hashes
+                    # Check if all target files already exist and lock provenance ref matches registry
                     $needFetch = ($null -eq $lockSkill -or $null -eq $lockSkill.files)
+                    if (-not $needFetch -and -not [string]::Equals([string]$lockSkill.ref, [string]$tpEntry.ref, [System.StringComparison]::OrdinalIgnoreCase)) {
+                        $needFetch = $true
+                    }
                     if (-not $needFetch) {
                         foreach ($targetBase in $skillTargets) {
                             $targetSkillDir = Join-Path $ProjectDir (Join-Path $targetBase $skillName)
