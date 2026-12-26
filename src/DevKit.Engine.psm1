@@ -1968,6 +1968,100 @@ function Test-DevKitProjectState {
     }
 }
 
+function Test-DevKitThirdPartyLockProvenance {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$SkillName,
+
+        [AllowNull()]
+        [psobject]$LockSkill,
+
+        [Parameter(Mandatory = $true)]
+        [psobject]$RegistryEntry,
+
+        [bool]$LockInvalid = $false
+    )
+
+    if ($LockInvalid) {
+        return [PSCustomObject]@{
+            Status      = "insufficient_evidence"
+            Description = "Lockfile is invalid JSON; cannot verify third-party skill '$SkillName'"
+        }
+    }
+    if ($null -eq $LockSkill) {
+        return [PSCustomObject]@{
+            Status      = "insufficient_evidence"
+            Description = "No lock entry for third-party skill '$SkillName'; cannot determine expected state"
+        }
+    }
+
+    $expectedRepo = [string]$RegistryEntry.repo
+    $expectedRef = [string]$RegistryEntry.ref
+    $expectedSubpath = ([string]$RegistryEntry.subpath).Replace('\', '/')
+    $expectedPolicy = if ($RegistryEntry.policy) { [string]$RegistryEntry.policy } else { "data-only" }
+
+    $missingProv = [System.Collections.Generic.List[string]]::new()
+    if ([string]::IsNullOrWhiteSpace([string]$LockSkill.repo)) { $missingProv.Add("repo") }
+    if ([string]::IsNullOrWhiteSpace([string]$LockSkill.ref)) { $missingProv.Add("ref") }
+    if ([string]::IsNullOrWhiteSpace([string]$LockSkill.subpath)) { $missingProv.Add("subpath") }
+    if ([string]::IsNullOrWhiteSpace([string]$LockSkill.policy)) { $missingProv.Add("policy") }
+
+    if ($missingProv.Count -gt 0) {
+        return [PSCustomObject]@{
+            Status      = "insufficient_evidence"
+            Description = "Lock entry for '$SkillName' is missing provenance metadata ($($missingProv -join ', '))"
+        }
+    }
+
+    $lockRepo = [string]$LockSkill.repo
+    $lockRef = [string]$LockSkill.ref
+    $lockSubpath = ([string]$LockSkill.subpath).Replace('\', '/')
+    $lockPolicy = [string]$LockSkill.policy
+
+    $mismatches = [System.Collections.Generic.List[string]]::new()
+    if (-not [string]::Equals($lockRepo, $expectedRepo, [System.StringComparison]::Ordinal)) {
+        $mismatches.Add("repo (lock='$lockRepo', registry='$expectedRepo')")
+    }
+    if (-not ($lockRef -cmatch '\A[0-9a-fA-F]{40}\z') -or -not [string]::Equals($lockRef, $expectedRef, [System.StringComparison]::OrdinalIgnoreCase)) {
+        $mismatches.Add("ref (lock='$lockRef', registry='$expectedRef')")
+    }
+    if (-not [string]::Equals($lockSubpath, $expectedSubpath, [System.StringComparison]::Ordinal)) {
+        $mismatches.Add("subpath (lock='$lockSubpath', registry='$expectedSubpath')")
+    }
+    if (-not [string]::Equals($lockPolicy, $expectedPolicy, [System.StringComparison]::Ordinal)) {
+        $mismatches.Add("policy (lock='$lockPolicy', registry='$expectedPolicy')")
+    }
+
+    if ($mismatches.Count -gt 0) {
+        return [PSCustomObject]@{
+            Status      = "provenance_mismatch"
+            Description = "Provenance mismatch for '$SkillName' between lock and registry: $($mismatches -join '; ')"
+        }
+    }
+
+    if ($null -eq $LockSkill.files -or $LockSkill.files -isnot [psobject] -or @($LockSkill.files.PSObject.Properties).Count -eq 0) {
+        return [PSCustomObject]@{
+            Status      = "insufficient_evidence"
+            Description = "Lock entry for '$SkillName' has no file hashes"
+        }
+    }
+
+    foreach ($prop in $LockSkill.files.PSObject.Properties) {
+        $entryHash = if ($null -ne $prop.Value) { [string]$prop.Value.sha256 } else { "" }
+        if ([string]::IsNullOrWhiteSpace($entryHash)) {
+            return [PSCustomObject]@{
+                Status      = "insufficient_evidence"
+                Description = "Lock entry for '$SkillName' is missing SHA-256 hash for one or more files"
+            }
+        }
+    }
+
+    return [PSCustomObject]@{
+        Status      = "ok"
+        Description = ""
+    }
+}
+
 function Get-DevKitProjectState {
     [CmdletBinding()]
     param(
@@ -2143,68 +2237,16 @@ function Get-DevKitProjectState {
                 $isThirdParty = $true
                 $lockSkill = $null
                 if ($null -ne $Lock -and $null -ne $Lock.skills) {
-                    $lockSkill = $Lock.skills.$skillName
+                    $exactLockProp = $Lock.skills.PSObject.Properties | Where-Object { $_.Name -ceq $skillName } | Select-Object -First 1
+                    if ($null -ne $exactLockProp) {
+                        $lockSkill = $exactLockProp.Value
+                    }
                 }
 
+                $provCheck = Test-DevKitThirdPartyLockProvenance -SkillName $skillName -LockSkill $lockSkill -RegistryEntry $tpEntry -LockInvalid $LockInvalid
+
                 if ($Offline) {
-                    $offlineIssue = $null
-                    $offlineStatus = $null
-                    if ($LockInvalid) {
-                        $offlineStatus = "insufficient_evidence"
-                        $offlineIssue = "Lockfile is invalid JSON; cannot verify third-party skill '$skillName' offline (remote verification not executed)"
-                    }
-                    elseif ($null -eq $lockSkill) {
-                        $offlineStatus = "insufficient_evidence"
-                        $offlineIssue = "No lock entry for third-party skill '$skillName'; cannot determine expected state offline (remote verification not executed)"
-                    }
-                    else {
-                        $expectedRepo = [string]$tpEntry.repo
-                        $expectedRef = [string]$tpEntry.ref
-                        $expectedSubpath = ([string]$tpEntry.subpath).Replace('\', '/')
-                        $expectedPolicy = if ($tpEntry.policy) { [string]$tpEntry.policy } else { "data-only" }
-
-                        $missingProv = [System.Collections.Generic.List[string]]::new()
-                        if ([string]::IsNullOrWhiteSpace([string]$lockSkill.repo)) { $missingProv.Add("repo") }
-                        if ([string]::IsNullOrWhiteSpace([string]$lockSkill.ref)) { $missingProv.Add("ref") }
-                        if ([string]::IsNullOrWhiteSpace([string]$lockSkill.subpath)) { $missingProv.Add("subpath") }
-                        if ([string]::IsNullOrWhiteSpace([string]$lockSkill.policy)) { $missingProv.Add("policy") }
-
-                        if ($missingProv.Count -gt 0) {
-                            $offlineStatus = "insufficient_evidence"
-                            $offlineIssue = "Lock entry for '$skillName' is missing provenance metadata ($($missingProv -join ', ')); cannot verify offline (remote verification not executed)"
-                        }
-                        else {
-                            $lockRepo = [string]$lockSkill.repo
-                            $lockRef = [string]$lockSkill.ref
-                            $lockSubpath = ([string]$lockSkill.subpath).Replace('\', '/')
-                            $lockPolicy = [string]$lockSkill.policy
-
-                            $mismatches = [System.Collections.Generic.List[string]]::new()
-                            if (-not [string]::Equals($lockRepo, $expectedRepo, [System.StringComparison]::OrdinalIgnoreCase)) {
-                                $mismatches.Add("repo (lock='$lockRepo', registry='$expectedRepo')")
-                            }
-                            if (-not [string]::Equals($lockRef, $expectedRef, [System.StringComparison]::OrdinalIgnoreCase)) {
-                                $mismatches.Add("ref (lock='$lockRef', registry='$expectedRef')")
-                            }
-                            if (-not [string]::Equals($lockSubpath, $expectedSubpath, [System.StringComparison]::Ordinal)) {
-                                $mismatches.Add("subpath (lock='$lockSubpath', registry='$expectedSubpath')")
-                            }
-                            if (-not [string]::Equals($lockPolicy, $expectedPolicy, [System.StringComparison]::Ordinal)) {
-                                $mismatches.Add("policy (lock='$lockPolicy', registry='$expectedPolicy')")
-                            }
-
-                            if ($mismatches.Count -gt 0) {
-                                $offlineStatus = "provenance_mismatch"
-                                $offlineIssue = "Provenance mismatch for '$skillName' between lock and registry: $($mismatches -join '; ') (remote verification not executed)"
-                            }
-                            elseif ($null -eq $lockSkill.files -or $lockSkill.files -isnot [psobject] -or @($lockSkill.files.PSObject.Properties).Count -eq 0) {
-                                $offlineStatus = "insufficient_evidence"
-                                $offlineIssue = "Lock entry for '$skillName' has no file hashes; cannot verify offline (remote verification not executed)"
-                            }
-                        }
-                    }
-
-                    if ($null -ne $offlineStatus) {
+                    if ($provCheck.Status -ne "ok") {
                         $results.Add([PSCustomObject]@{
                             Type         = "skill"
                             Component    = $skillName
@@ -2214,11 +2256,11 @@ function Get-DevKitProjectState {
                             TargetPath   = $null
                             Source       = "third-party:github:$($tpEntry.repo)@$($tpEntry.ref)"
                             SourcePath   = $null
-                            Status       = $offlineStatus
+                            Status       = $provCheck.Status
                             SourceHash   = $null
                             LockHash     = $null
                             TargetHash   = $null
-                            Description  = $offlineIssue
+                            Description  = "$($provCheck.Description) (remote verification not executed)"
                             IsThirdParty = $true
                             Repo         = $tpEntry.repo
                             Ref          = $tpEntry.ref
@@ -2231,41 +2273,10 @@ function Get-DevKitProjectState {
                     }
 
                     $files = @{}
-                    $missingHash = $false
                     foreach ($prop in $lockSkill.files.PSObject.Properties) {
-                        $entryHash = if ($null -ne $prop.Value) { [string]$prop.Value.sha256 } else { "" }
-                        if ([string]::IsNullOrWhiteSpace($entryHash)) {
-                            $missingHash = $true
-                            break
-                        }
                         $files[$prop.Name] = @{
-                            sha256 = $entryHash
+                            sha256 = [string]$prop.Value.sha256
                         }
-                    }
-                    if ($missingHash) {
-                        $results.Add([PSCustomObject]@{
-                            Type         = "skill"
-                            Component    = $skillName
-                            Skill        = $skillName
-                            File         = "*"
-                            Target       = "*"
-                            TargetPath   = $null
-                            Source       = "third-party:github:$($tpEntry.repo)@$($tpEntry.ref)"
-                            SourcePath   = $null
-                            Status       = "insufficient_evidence"
-                            SourceHash   = $null
-                            LockHash     = $null
-                            TargetHash   = $null
-                            Description  = "Lock entry for '$skillName' is missing SHA-256 hash for one or more files (remote verification not executed)"
-                            IsThirdParty = $true
-                            Repo         = $tpEntry.repo
-                            Ref          = $tpEntry.ref
-                            Subpath      = $tpEntry.subpath
-                            Policy       = if ($tpEntry.policy) { $tpEntry.policy } else { "data-only" }
-                            License      = $tpEntry.license
-                            TempBase     = $null
-                        })
-                        continue
                     }
 
                     $resolved = @{
@@ -2283,11 +2294,8 @@ function Get-DevKitProjectState {
                     }
                 }
                 else {
-                    # Check if all target files already exist and lock provenance ref matches registry
-                    $needFetch = ($null -eq $lockSkill -or $null -eq $lockSkill.files)
-                    if (-not $needFetch -and -not [string]::Equals([string]$lockSkill.ref, [string]$tpEntry.ref, [System.StringComparison]::OrdinalIgnoreCase)) {
-                        $needFetch = $true
-                    }
+                    # Only reuse lock when complete provenance matches current registry and all target files exist safely
+                    $needFetch = ($provCheck.Status -ne "ok")
                     if (-not $needFetch) {
                         foreach ($targetBase in $skillTargets) {
                             $null = Test-DevKitSafeTargetPath -ProjectDir $ProjectDir -RelativeTarget $targetBase
