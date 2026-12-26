@@ -2993,6 +2993,9 @@ function Invoke-DevKitSync {
     $guardStream = $null
     $guardAcquired = $false
 
+    $writePlan = [System.Collections.Generic.List[psobject]]::new()
+    $plannedTargets = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+
     try {
         $state = Get-DevKitProjectState -ProjectDir $ProjectDir -Manifest $Manifest -Lock $lock -DevKitRoot $DevKitRoot -FetchDirectories $fetchDirectories -Offline:$Offline -LockInvalid:$lockInvalid
         foreach ($item in $state) {
@@ -3078,18 +3081,34 @@ function Invoke-DevKitSync {
                 "missing" {
                     $missingCount++
                     if (-not $DryRun) {
-                        $targetDir = [System.IO.Path]::GetDirectoryName($item.TargetPath)
-                        if (-not (Test-Path -Path $targetDir)) {
-                            New-Item -ItemType Directory -Path $targetDir -Force | Out-Null
+                        if ([string]::IsNullOrWhiteSpace($item.TargetPath) -or [string]::IsNullOrWhiteSpace($item.SourcePath)) {
+                            $blockedCount++
+                            $incompleteCount++
+                            Write-Error "Planned write for '$($item.Target)' is missing source or target path."
                         }
-                        Copy-Item -Path $item.SourcePath -Destination $item.TargetPath
-                        $materializedCount++
+                        elseif (-not $plannedTargets.Add([System.IO.Path]::GetFullPath($item.TargetPath))) {
+                            $blockedCount++
+                            Write-Error "Duplicate destination detected in sync plan: $($item.Target)"
+                        }
+                        else {
+                            $writePlan.Add($item)
+                        }
                     }
                 }
                 "update_available" {
                     if (-not $DryRun) {
-                        Copy-Item -Path $item.SourcePath -Destination $item.TargetPath
-                        $materializedCount++
+                        if ([string]::IsNullOrWhiteSpace($item.TargetPath) -or [string]::IsNullOrWhiteSpace($item.SourcePath)) {
+                            $blockedCount++
+                            $incompleteCount++
+                            Write-Error "Planned update for '$($item.Target)' is missing source or target path."
+                        }
+                        elseif (-not $plannedTargets.Add([System.IO.Path]::GetFullPath($item.TargetPath))) {
+                            $blockedCount++
+                            Write-Error "Duplicate destination detected in sync plan: $($item.Target)"
+                        }
+                        else {
+                            $writePlan.Add($item)
+                        }
                     }
                 }
                 "modified" {
@@ -3119,6 +3138,7 @@ function Invoke-DevKitSync {
         }
 
         if (-not $DryRun -and $blockedCount -eq 0) {
+            # Phase 2: Acquire checkout guard before ANY persistent write
             if ($StateScope -eq "checkout") {
                 $checkout = Get-DevKitCheckoutIdentity -ProjectDir $ProjectDir
                 $guardFile = Join-Path $DevKitRoot ".agent-devkit-checkout-$($checkout.Id).sync"
@@ -3130,23 +3150,185 @@ function Invoke-DevKitSync {
                 $guardAcquired = $true
             }
 
-            $newLock = [PSCustomObject]@{
-                lockfileVersion = "1.0.0"
-                generatedAt     = (Get-Date -Format "yyyy-MM-ddTHH:mm:ssZ")
-                profile         = "$activeProfile@1.0.0"
-                skills          = $newLockSkills
-                hooks           = $newLockHooks
-                instructions    = $newLockInstructions
-                rules           = $newLockRules
-                agents          = $newLockAgents
-                configs         = $newLockConfigs
-                overlays        = $newLockOverlays
-            }
-            Save-DevKitLock -ProjectDir $ProjectDir -LockObject $newLock -ProfileName $activeProfile -StateDir $StateDir -DevKitRoot $DevKitRoot -StateScope $StateScope
+            # Phase 3: Prepare rollback tracking (in-memory only)
+            $canonProject = (Resolve-DevKitCanonicalPath -Path $ProjectDir).TrimEnd('\', '/')
+            $canonProjWithSep = $canonProject + [System.IO.Path]::DirectorySeparatorChar
+            $createdDirs = [System.Collections.Generic.List[string]]::new()
+            $fileOps = [System.Collections.Generic.List[psobject]]::new()
 
-            if (-not $NoGitExclude) {
-                $excludePaths = Get-DevKitProfileExcludePaths -Manifest $Manifest -ProfileName $activeProfile -DevKitRoot $DevKitRoot
-                Set-DevKitGitExclude -ProjectDir $ProjectDir -ExcludePaths $excludePaths | Out-Null
+            $lockPath = Get-DevKitLockPath -ProjectDir $ProjectDir -ProfileName $activeProfile -StateDir $StateDir -DevKitRoot $DevKitRoot -StateScope $StateScope
+            $lockExisted = Test-Path -LiteralPath $lockPath -PathType Leaf
+            $lockParentDir = Split-Path -Parent $lockPath
+            $lockParentExisted = if (-not [string]::IsNullOrWhiteSpace($lockParentDir)) { Test-Path -LiteralPath $lockParentDir -PathType Container } else { $true }
+            $lockBackupBytes = if ($lockExisted) { [System.IO.File]::ReadAllBytes($lockPath) } else { $null }
+            $lockWritten = $false
+
+            $excludePath = Join-Path $ProjectDir ".git\info\exclude"
+            $excludeExisted = (-not $NoGitExclude) -and (Test-Path -LiteralPath $excludePath -PathType Leaf)
+            $excludeBackupBytes = if ($excludeExisted) { [System.IO.File]::ReadAllBytes($excludePath) } else { $null }
+            $excludeWritten = $false
+
+            try {
+                # Phase 4: Revalidate and materialize planned files
+                foreach ($planItem in $writePlan) {
+                    $targetFull = [System.IO.Path]::GetFullPath($planItem.TargetPath)
+                    if (-not $targetFull.StartsWith($canonProjWithSep, [System.StringComparison]::OrdinalIgnoreCase)) {
+                        throw "Path traversal detected: target '$($planItem.Target)' escapes project root '$ProjectDir'."
+                    }
+                    $relFromProj = $targetFull.Substring($canonProjWithSep.Length).Replace('\', '/')
+                    $safeTarget = Test-DevKitSafeTargetPath -ProjectDir $ProjectDir -RelativeTarget $relFromProj
+
+                    if (-not (Test-Path -LiteralPath $planItem.SourcePath -PathType Leaf)) {
+                        throw "Source file no longer available before write: '$($planItem.SourcePath)'."
+                    }
+
+                    $existed = Test-Path -LiteralPath $safeTarget -PathType Leaf
+                    $backupBytes = $null
+                    if ($planItem.Status -eq "missing") {
+                        if (Test-Path -LiteralPath $safeTarget) {
+                            throw "Target changed after planning: '$($planItem.Target)' now exists."
+                        }
+                    }
+                    elseif ($planItem.Status -eq "update_available") {
+                        if (-not $existed) {
+                            throw "Target changed after planning: '$($planItem.Target)' no longer exists."
+                        }
+                        $currentHash = Get-DevKitSha256 -Path $safeTarget
+                        if ($currentHash -cne $planItem.TargetHash) {
+                            throw "Target changed after planning: '$($planItem.Target)' was modified concurrently."
+                        }
+                        $backupBytes = [System.IO.File]::ReadAllBytes($safeTarget)
+                    }
+
+                    # Create missing parent directories segment-by-segment so rollback only removes dirs we created
+                    $targetDir = [System.IO.Path]::GetDirectoryName($safeTarget)
+                    if (-not (Test-Path -LiteralPath $targetDir -PathType Container)) {
+                        $dirsToCreate = [System.Collections.Generic.List[string]]::new()
+                        $cursor = $targetDir
+                        while (-not [string]::IsNullOrWhiteSpace($cursor) -and -not (Test-Path -LiteralPath $cursor)) {
+                            $dirsToCreate.Add($cursor)
+                            $parent = Split-Path -Parent $cursor
+                            if ($parent -eq $cursor) { break }
+                            $cursor = $parent
+                        }
+                        for ($d = $dirsToCreate.Count - 1; $d -ge 0; $d--) {
+                            New-Item -ItemType Directory -Path $dirsToCreate[$d] -ErrorAction Stop | Out-Null
+                            $createdDirs.Add($dirsToCreate[$d])
+                        }
+                    }
+
+                    Copy-Item -LiteralPath $planItem.SourcePath -Destination $safeTarget -Force -ErrorAction Stop
+                    $postHash = Get-DevKitSha256 -Path $safeTarget
+                    $fileOps.Add([PSCustomObject]@{
+                        TargetPath  = $safeTarget
+                        Existed     = $existed
+                        BackupBytes = $backupBytes
+                        PostHash    = $postHash
+                    })
+                    $materializedCount++
+                }
+
+                # Phase 5: Persist lock last, then managed Git excludes
+                $newLock = [PSCustomObject]@{
+                    lockfileVersion = "1.0.0"
+                    generatedAt     = (Get-Date -Format "yyyy-MM-ddTHH:mm:ssZ")
+                    profile         = "$activeProfile@1.0.0"
+                    skills          = $newLockSkills
+                    hooks           = $newLockHooks
+                    instructions    = $newLockInstructions
+                    rules           = $newLockRules
+                    agents          = $newLockAgents
+                    configs         = $newLockConfigs
+                    overlays        = $newLockOverlays
+                }
+                Save-DevKitLock -ProjectDir $ProjectDir -LockObject $newLock -ProfileName $activeProfile -StateDir $StateDir -DevKitRoot $DevKitRoot -StateScope $StateScope
+                $lockWritten = $true
+
+                if (-not $NoGitExclude) {
+                    $excludePaths = Get-DevKitProfileExcludePaths -Manifest $Manifest -ProfileName $activeProfile -DevKitRoot $DevKitRoot
+                    Set-DevKitGitExclude -ProjectDir $ProjectDir -ExcludePaths $excludePaths | Out-Null
+                    $excludeWritten = $true
+                }
+            }
+            catch {
+                $originalError = $_
+                $rollbackErrors = [System.Collections.Generic.List[string]]::new()
+
+                # Restore git exclude if written
+                if ($excludeWritten) {
+                    try {
+                        if ($excludeExisted) {
+                            [System.IO.File]::WriteAllBytes($excludePath, $excludeBackupBytes)
+                        }
+                        elseif (Test-Path -LiteralPath $excludePath -PathType Leaf) {
+                            Remove-Item -LiteralPath $excludePath -Force -ErrorAction Stop
+                        }
+                    }
+                    catch {
+                        $rollbackErrors.Add("Failed to restore git exclude '$excludePath': $($_.Exception.Message)")
+                    }
+                }
+
+                # Restore lockfile if written
+                if ($lockWritten) {
+                    try {
+                        if ($lockExisted) {
+                            [System.IO.File]::WriteAllBytes($lockPath, $lockBackupBytes)
+                        }
+                        elseif (Test-Path -LiteralPath $lockPath -PathType Leaf) {
+                            Remove-Item -LiteralPath $lockPath -Force -ErrorAction Stop
+                            if (-not $lockParentExisted -and (Test-Path -LiteralPath $lockParentDir -PathType Container)) {
+                                if (@([System.IO.Directory]::EnumerateFileSystemEntries($lockParentDir)).Count -eq 0) {
+                                    [System.IO.Directory]::Delete($lockParentDir)
+                                }
+                            }
+                        }
+                    }
+                    catch {
+                        $rollbackErrors.Add("Failed to restore lockfile '$lockPath': $($_.Exception.Message)")
+                    }
+                }
+
+                # Restore materialized files in reverse order without clobbering concurrent external edits
+                for ($i = $fileOps.Count - 1; $i -ge 0; $i--) {
+                    $op = $fileOps[$i]
+                    try {
+                        if (Test-Path -LiteralPath $op.TargetPath -PathType Leaf) {
+                            $currentHash = Get-DevKitSha256 -Path $op.TargetPath
+                            if ($currentHash -cne $op.PostHash) {
+                                $rollbackErrors.Add("Skipping rollback of '$($op.TargetPath)' due to concurrent external modification.")
+                                continue
+                            }
+                        }
+                        if ($op.Existed) {
+                            [System.IO.File]::WriteAllBytes($op.TargetPath, $op.BackupBytes)
+                        }
+                        elseif (Test-Path -LiteralPath $op.TargetPath -PathType Leaf) {
+                            Remove-Item -LiteralPath $op.TargetPath -Force -ErrorAction Stop
+                        }
+                    }
+                    catch {
+                        $rollbackErrors.Add("Failed to roll back '$($op.TargetPath)': $($_.Exception.Message)")
+                    }
+                }
+
+                # Remove directories created by this operation in reverse order, only if empty
+                for ($d = $createdDirs.Count - 1; $d -ge 0; $d--) {
+                    $dir = $createdDirs[$d]
+                    try {
+                        if ((Test-Path -LiteralPath $dir -PathType Container) -and @([System.IO.Directory]::EnumerateFileSystemEntries($dir)).Count -eq 0) {
+                            [System.IO.Directory]::Delete($dir)
+                        }
+                    }
+                    catch {
+                        $rollbackErrors.Add("Failed to remove created directory '$dir': $($_.Exception.Message)")
+                    }
+                }
+
+                if ($rollbackErrors.Count -gt 0) {
+                    throw "Sync failed ($($originalError.Exception.Message)) and rollback reported errors (state may be inconsistent): $($rollbackErrors -join '; ')"
+                }
+                throw $originalError
             }
         }
     }
