@@ -3161,12 +3161,12 @@ function Invoke-DevKitSync {
             $lockParentDir = Split-Path -Parent $lockPath
             $lockParentExisted = if (-not [string]::IsNullOrWhiteSpace($lockParentDir)) { Test-Path -LiteralPath $lockParentDir -PathType Container } else { $true }
             $lockBackupBytes = if ($lockExisted) { [System.IO.File]::ReadAllBytes($lockPath) } else { $null }
-            $lockWritten = $false
+            $lockAttempted = $false
 
             $excludePath = Join-Path $ProjectDir ".git\info\exclude"
             $excludeExisted = (-not $NoGitExclude) -and (Test-Path -LiteralPath $excludePath -PathType Leaf)
             $excludeBackupBytes = if ($excludeExisted) { [System.IO.File]::ReadAllBytes($excludePath) } else { $null }
-            $excludeWritten = $false
+            $excludeAttempted = $false
 
             try {
                 # Phase 4: Revalidate and materialize planned files
@@ -3217,14 +3217,20 @@ function Invoke-DevKitSync {
                         }
                     }
 
-                    Copy-Item -LiteralPath $planItem.SourcePath -Destination $safeTarget -Force -ErrorAction Stop
-                    $postHash = Get-DevKitSha256 -Path $safeTarget
-                    $fileOps.Add([PSCustomObject]@{
+                    # Record write intent BEFORE modifying target so partial writes and hash failures are always recovered
+                    $fileOp = [PSCustomObject]@{
                         TargetPath  = $safeTarget
                         Existed     = $existed
                         BackupBytes = $backupBytes
-                        PostHash    = $postHash
-                    })
+                        PostHash    = $null
+                        State       = "writing"
+                    }
+                    $fileOps.Add($fileOp)
+
+                    Copy-Item -LiteralPath $planItem.SourcePath -Destination $safeTarget -Force -ErrorAction Stop
+                    $postHash = Get-DevKitSha256 -Path $safeTarget
+                    $fileOp.PostHash = $postHash
+                    $fileOp.State = "written"
                     $materializedCount++
                 }
 
@@ -3241,21 +3247,21 @@ function Invoke-DevKitSync {
                     configs         = $newLockConfigs
                     overlays        = $newLockOverlays
                 }
+                $lockAttempted = $true
                 Save-DevKitLock -ProjectDir $ProjectDir -LockObject $newLock -ProfileName $activeProfile -StateDir $StateDir -DevKitRoot $DevKitRoot -StateScope $StateScope
-                $lockWritten = $true
 
                 if (-not $NoGitExclude) {
                     $excludePaths = Get-DevKitProfileExcludePaths -Manifest $Manifest -ProfileName $activeProfile -DevKitRoot $DevKitRoot
+                    $excludeAttempted = $true
                     Set-DevKitGitExclude -ProjectDir $ProjectDir -ExcludePaths $excludePaths | Out-Null
-                    $excludeWritten = $true
                 }
             }
             catch {
                 $originalError = $_
                 $rollbackErrors = [System.Collections.Generic.List[string]]::new()
 
-                # Restore git exclude if written
-                if ($excludeWritten) {
+                # Restore git exclude if write was attempted (covers partial writes before return)
+                if ($excludeAttempted) {
                     try {
                         if ($excludeExisted) {
                             [System.IO.File]::WriteAllBytes($excludePath, $excludeBackupBytes)
@@ -3269,8 +3275,8 @@ function Invoke-DevKitSync {
                     }
                 }
 
-                # Restore lockfile if written
-                if ($lockWritten) {
+                # Restore lockfile if write was attempted (covers partial writes before return)
+                if ($lockAttempted) {
                     try {
                         if ($lockExisted) {
                             [System.IO.File]::WriteAllBytes($lockPath, $lockBackupBytes)
@@ -3289,11 +3295,11 @@ function Invoke-DevKitSync {
                     }
                 }
 
-                # Restore materialized files in reverse order without clobbering concurrent external edits
+                # Restore materialized or partially written files in reverse order without clobbering concurrent external edits
                 for ($i = $fileOps.Count - 1; $i -ge 0; $i--) {
                     $op = $fileOps[$i]
                     try {
-                        if (Test-Path -LiteralPath $op.TargetPath -PathType Leaf) {
+                        if ($op.State -eq "written" -and (Test-Path -LiteralPath $op.TargetPath -PathType Leaf)) {
                             $currentHash = Get-DevKitSha256 -Path $op.TargetPath
                             if ($currentHash -cne $op.PostHash) {
                                 $rollbackErrors.Add("Skipping rollback of '$($op.TargetPath)' due to concurrent external modification.")
