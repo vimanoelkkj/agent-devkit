@@ -6,6 +6,8 @@ $ErrorActionPreference = "Stop"
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $devKitRoot = Split-Path -Parent $scriptDir
 
+& (Join-Path $scriptDir "devkit-profile-mutation.test.ps1")
+
 $modulePath = Join-Path $devKitRoot "src\DevKit.Engine.psm1"
 Import-Module $modulePath -Force -DisableNameChecking
 

@@ -1013,6 +1013,54 @@ function Get-DevKitSkillInfo {
     return $matches[0]
 }
 
+function Set-DevKitProfileSkillDeclaration {
+    param(
+        [string]$ProfilePath,
+        [string]$Content,
+        [string]$PropertyName,
+        [string[]]$Skills
+    )
+
+    $json = ConvertTo-Json -InputObject $Skills -Compress
+    # Find the top-level declaration in the validated JSON. Leave unrelated
+    # values in their original form, including dates, numbers and deep objects.
+    $tokens = @([regex]::Matches($Content, '"(?:\\.|[^"\\])*"|[{}\[\],:]|//[^\r\n]*|/\*[\s\S]*?\*/|-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|true|false|null') |
+        Where-Object { -not ($_.Value.StartsWith('//') -or $_.Value.StartsWith('/*')) })
+    if ($tokens.Count -lt 2 -or $tokens[0].Value -ne '{') {
+        throw "Profile '$ProfilePath' must contain a JSON object."
+    }
+
+    $depth = 1
+    $valueStart = -1
+    $updated = $null
+    for ($i = 1; $i -lt $tokens.Count; $i++) {
+        $token = $tokens[$i]
+        if ($depth -eq 1) {
+            if ($valueStart -ge 0 -and ($token.Value -eq ',' -or $token.Value -eq '}')) {
+                $previous = $tokens[$i - 1]
+                $valueEnd = $previous.Index + $previous.Length
+                $updated = $Content.Remove($valueStart, $valueEnd - $valueStart).Insert($valueStart, $json)
+                $valueStart = -1
+            }
+            if ($token.Value -eq '}') {
+                if ($null -eq $updated) {
+                    $separator = if ($i -eq 1 -or $tokens[$i - 1].Value -eq ',') { '' } else { ', ' }
+                    $updated = $Content.Insert($token.Index, "$separator""$PropertyName"": $json")
+                }
+                break
+            }
+            if ($token.Value.StartsWith('"') -and $tokens[$i + 1].Value -eq ':') {
+                $key = $token.Value | ConvertFrom-Json
+                if ($key -eq $PropertyName) { $valueStart = $tokens[$i + 2].Index }
+            }
+        }
+        if ($token.Value -eq '{' -or $token.Value -eq '[') { $depth++ }
+        if ($token.Value -eq '}' -or $token.Value -eq ']') { $depth-- }
+    }
+
+    [System.IO.File]::WriteAllText($ProfilePath, $updated, [System.Text.UTF8Encoding]::new($false))
+}
+
 function Add-DevKitProfileSkill {
     [CmdletBinding()]
     param(
@@ -1068,30 +1116,24 @@ function Add-DevKitProfileSkill {
     }
 
     if ($matchedSkill.Category -eq "third-party") {
+        $targetList = "thirdPartySkills"
         $existingTpSkills.Add($SkillName)
+        $declaration = $existingTpSkills
     }
     else {
+        $targetList = "skills"
         $existingSkills.Add($SkillName)
+        $declaration = $existingSkills
     }
 
-    $updatedProfile = [ordered]@{
-        name             = $profileObj.name
-        version          = $profileObj.version
-        description      = $profileObj.description
-        skills           = @($existingSkills)
-        hooks            = if ($profileObj.hooks) { @($profileObj.hooks) } else { @() }
-        thirdPartySkills = @($existingTpSkills)
-    }
-
-    $json = $updatedProfile | ConvertTo-Json -Depth 10
-    [System.IO.File]::WriteAllText($profilePath, $json + "`n", [System.Text.UTF8Encoding]::new($false))
+    Set-DevKitProfileSkillDeclaration -ProfilePath $profilePath -Content $content -PropertyName $targetList -Skills $declaration
 
     return [PSCustomObject]@{
         ProfileName = $ProfileName
         SkillName   = $SkillName
         Category    = $matchedSkill.Category
         Action      = "added"
-        TargetList  = if ($matchedSkill.Category -eq "third-party") { "thirdPartySkills" } else { "skills" }
+        TargetList  = $targetList
         Message     = "Skill '$SkillName' added to profile '$ProfileName' ($($matchedSkill.Category))."
     }
 }
@@ -1140,17 +1182,8 @@ function Remove-DevKitProfileSkill {
         throw "Skill '$SkillName' is not declared in profile '$ProfileName'."
     }
 
-    $updatedProfile = [ordered]@{
-        name             = $profileObj.name
-        version          = $profileObj.version
-        description      = $profileObj.description
-        skills           = @($existingSkills)
-        hooks            = if ($profileObj.hooks) { @($profileObj.hooks) } else { @() }
-        thirdPartySkills = @($existingTpSkills)
-    }
-
-    $json = $updatedProfile | ConvertTo-Json -Depth 10
-    [System.IO.File]::WriteAllText($profilePath, $json + "`n", [System.Text.UTF8Encoding]::new($false))
+    $declaration = if ($removedFrom -eq "skills") { $existingSkills.ToArray() } else { $existingTpSkills.ToArray() }
+    Set-DevKitProfileSkillDeclaration -ProfilePath $profilePath -Content $content -PropertyName $removedFrom -Skills @($declaration)
 
     return [PSCustomObject]@{
         ProfileName = $ProfileName
