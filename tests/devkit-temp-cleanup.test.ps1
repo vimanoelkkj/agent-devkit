@@ -70,6 +70,74 @@ try {
     $state = @(Test-DevKitProjectState @arguments -Manifest $manifest)
     Assert-Cleanup ($state.Count -gt 0 -and (Test-Path -LiteralPath $state[0].SourcePath -PathType Leaf)) 'Direct state callers must retain usable sources'
     Assert-Cleanup (Test-Path -LiteralPath $file -PathType Leaf) 'Cleanup removed the pre-existing mock source'
+
+    # ReadOnly directory cleanup and allowlist safety checks (DK-R02)
+    $tempRoot = [IO.Path]::GetTempPath()
+    $roEmpty = (New-Item -ItemType Directory -Path (Join-Path $tempRoot ("devkit-tp-git-" + [guid]::NewGuid().ToString('N'))) -Force).FullName
+    $roNested = (New-Item -ItemType Directory -Path (Join-Path $tempRoot ("devkit-tp-git-" + [guid]::NewGuid().ToString('N'))) -Force).FullName
+    $roExternal = (New-Item -ItemType Directory -Path (Join-Path $tempRoot ("devkit-external-ro-" + [guid]::NewGuid().ToString('N'))) -Force).FullName
+    $roBadName = (New-Item -ItemType Directory -Path (Join-Path $tempRoot 'devkit-tp-git-invalid-name') -Force).FullName
+    $roSubParent = (New-Item -ItemType Directory -Path (Join-Path $tempRoot ("devkit-sub-parent-" + [guid]::NewGuid().ToString('N'))) -Force).FullName
+    $roNestedOutside = (New-Item -ItemType Directory -Path (Join-Path $roSubParent ("devkit-tp-git-" + ('e' * 32))) -Force).FullName
+    $created.Add($roEmpty)
+    $created.Add($roNested)
+    try {
+        $diEmpty = [IO.DirectoryInfo]::new($roEmpty)
+        $diEmpty.Attributes = $diEmpty.Attributes -bor [IO.FileAttributes]::ReadOnly
+
+        $roSub = (New-Item -ItemType Directory -Path (Join-Path $roNested 'sub') -Force).FullName
+        $roLeaf = Join-Path $roSub 'file.txt'
+        Set-Content -LiteralPath $roLeaf -Value 'readonly'
+        $fiLeaf = [IO.FileInfo]::new($roLeaf)
+        $fiLeaf.Attributes = $fiLeaf.Attributes -bor [IO.FileAttributes]::ReadOnly -bor [IO.FileAttributes]::Hidden
+        $diSub = [IO.DirectoryInfo]::new($roSub)
+        $diSub.Attributes = $diSub.Attributes -bor [IO.FileAttributes]::ReadOnly -bor [IO.FileAttributes]::Hidden
+        $diNested = [IO.DirectoryInfo]::new($roNested)
+        $diNested.Attributes = $diNested.Attributes -bor [IO.FileAttributes]::ReadOnly
+
+        foreach ($protected in @($roExternal, $roBadName, $roNestedOutside)) {
+            $diProt = [IO.DirectoryInfo]::new($protected)
+            $diProt.Attributes = $diProt.Attributes -bor [IO.FileAttributes]::ReadOnly
+        }
+
+        & $module { param($Paths) Remove-DevKitFetchDirectories -Paths $Paths -WarningAction SilentlyContinue } @(
+            $roEmpty, $roNested, $roExternal, $roBadName, $roNestedOutside
+        )
+
+        Assert-Cleanup (-not (Test-Path -LiteralPath $roEmpty)) 'Cleanup failed to remove empty ReadOnly fetch directory'
+        Assert-Cleanup (-not (Test-Path -LiteralPath $roNested)) 'Cleanup failed to remove nested ReadOnly fetch directory/subdir/file'
+        foreach ($protected in @($roExternal, $roBadName, $roNestedOutside)) {
+            Assert-Cleanup (Test-Path -LiteralPath $protected) "Cleanup removed protected directory: $protected"
+            Assert-Cleanup ([bool]([IO.DirectoryInfo]::new($protected).Attributes -band [IO.FileAttributes]::ReadOnly)) "Cleanup altered ReadOnly attribute on protected directory: $protected"
+        }
+    }
+    finally {
+        foreach ($dir in @($roEmpty, $roNested, $roExternal, $roBadName, $roSubParent)) {
+            if (Test-Path -LiteralPath $dir) {
+                $pending = [Collections.Generic.Stack[string]]::new()
+                $toClear = [Collections.Generic.List[string]]::new()
+                $pending.Push($dir)
+                while ($pending.Count -gt 0) {
+                    $cur = $pending.Pop()
+                    $toClear.Add($cur)
+                    $curInfo = [IO.DirectoryInfo]::new($cur)
+                    foreach ($c in $curInfo.EnumerateFileSystemInfos()) {
+                        if ($c -is [IO.DirectoryInfo]) { $pending.Push($c.FullName) }
+                        elseif ($c.Attributes -band [IO.FileAttributes]::ReadOnly) {
+                            $c.Attributes = $c.Attributes -band (-bnot [IO.FileAttributes]::ReadOnly)
+                        }
+                    }
+                }
+                foreach ($d in $toClear) {
+                    $di = [IO.DirectoryInfo]::new($d)
+                    if ($di.Attributes -band [IO.FileAttributes]::ReadOnly) {
+                        $di.Attributes = $di.Attributes -band (-bnot [IO.FileAttributes]::ReadOnly)
+                    }
+                }
+                Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
 }
 finally {
     foreach ($path in $created) {

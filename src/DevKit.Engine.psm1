@@ -1377,6 +1377,9 @@ function Remove-DevKitFetchDirectories {
             foreach ($child in $Item.EnumerateFileSystemInfos()) {
                 Remove-FetchTree $child
             }
+            if ($Item.Attributes -band [System.IO.FileAttributes]::ReadOnly) {
+                $Item.Attributes = $Item.Attributes -band (-bnot [System.IO.FileAttributes]::ReadOnly)
+            }
             $Item.Delete()
         }
         else {
