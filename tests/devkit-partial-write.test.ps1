@@ -1,4 +1,4 @@
-param([string]$DevKitRoot = (Split-Path -Parent $PSScriptRoot))
+﻿param([string]$DevKitRoot = (Split-Path -Parent $PSScriptRoot))
 $ErrorActionPreference = 'Stop'
 
 $module = Import-Module (Join-Path $DevKitRoot 'src/DevKit.Engine.psm1') -Force -DisableNameChecking -PassThru
@@ -130,7 +130,7 @@ try {
     Assert-PW ($err -like '*INJECTED_POST_WRITE_HASH_FAILURE*') "PW3: original hash error must propagate, got '$err'"
     Assert-PW ((Get-TreeSnapshot $project) -ceq $snapProj) 'PW3: written file must be rolled back when post-write hash fails'
 
-    # 4. Partial write to initially ABSENT lockfile
+    # 4. Partial write to initially ABSENT lockfile — unowned content preserved with explicit incomplete recovery diagnostic
     Reset-Dir $project; Reset-Dir $stateDir
     $snapProj = Get-TreeSnapshot $project; $snapState = Get-TreeSnapshot $stateDir
     $module = Reload-Module
@@ -144,11 +144,11 @@ try {
     }
     $err = ''
     try { $null = Invoke-DevKitSync -ProjectDir $project -Manifest $manifest -StateDir $stateDir -DevKitRoot $devKit -NoGitExclude } catch { $err = $_.Exception.Message }
-    Assert-PW ($err -like '*INJECTED_PARTIAL_LOCK_ABSENT*') "PW4: original exception must propagate, got '$err'"
+    Assert-PW ($err -like '*INJECTED_PARTIAL_LOCK_ABSENT*' -and $err -like '*Incomplete recovery*') "PW4: must preserve original error and report incomplete recovery, got '$err'"
     Assert-PW ((Get-TreeSnapshot $project) -ceq $snapProj) 'PW4: materialized files must be rolled back'
-    Assert-PW ((Get-TreeSnapshot $stateDir) -ceq $snapState) 'PW4: partial absent lockfile must be removed'
+    Assert-PW ((Test-Path -LiteralPath (Join-Path $stateDir 'agent-devkit.lock')) -and [IO.File]::ReadAllText((Join-Path $stateDir 'agent-devkit.lock')) -ceq '{partial-lock') 'PW4: unowned lock content must be preserved safely'
 
-    # 5. Partial write to PRE-EXISTING lockfile
+    # 5. Partial write to PRE-EXISTING lockfile — unowned content preserved with recoverable backup reported
     Setup-ExistingV1
     Set-Content -LiteralPath $fileA -Value '# Skill A v2' -NoNewline
     $snapProj = Get-TreeSnapshot $project; $snapState = Get-TreeSnapshot $stateDir
@@ -163,12 +163,13 @@ try {
     }
     $err = ''
     try { $null = Invoke-DevKitSync -ProjectDir $project -Manifest $manifest -StateDir $stateDir -DevKitRoot $devKit -NoGitExclude } catch { $err = $_.Exception.Message }
-    Assert-PW ($err -like '*INJECTED_PARTIAL_LOCK_EXISTING*') "PW5: original exception must propagate, got '$err'"
+    Assert-PW ($err -like '*INJECTED_PARTIAL_LOCK_EXISTING*' -and $err -like '*Incomplete recovery*' -and $err -like '*devkit-recovery-*') "PW5: must preserve original error, report incomplete recovery, and preserve backup, got '$err'"
     Assert-PW ((Get-TreeSnapshot $project) -ceq $snapProj) 'PW5: replaced file must be restored to v1'
-    Assert-PW ((Get-TreeSnapshot $stateDir) -ceq $snapState) 'PW5: partial pre-existing lockfile must be restored to original bytes'
+    Assert-PW ([IO.File]::ReadAllText((Join-Path $stateDir 'agent-devkit.lock')) -ceq '{corrupted-partial-lock') 'PW5: unowned lock content must not be silently overwritten'
+    if ($err -match '(C:\\[^\s;''"]*devkit-recovery-[a-f0-9]{32})') { Remove-Item -LiteralPath $Matches[1] -Recurse -Force -ErrorAction SilentlyContinue }
     Set-Content -LiteralPath $fileA -Value '# Skill A v1' -NoNewline
 
-    # 6. Partial write to initially ABSENT .git/info/exclude
+    # 6. Partial write to initially ABSENT .git/info/exclude — unowned content preserved with explicit incomplete recovery diagnostic
     Reset-Dir $project; Reset-Dir $stateDir
     Setup-GitExclude $null
     $snapProj = Get-TreeSnapshot $project; $snapState = Get-TreeSnapshot $stateDir
@@ -183,11 +184,11 @@ try {
     }
     $err = ''
     try { $null = Invoke-DevKitSync -ProjectDir $project -Manifest $manifest -StateDir $stateDir -DevKitRoot $devKit } catch { $err = $_.Exception.Message }
-    Assert-PW ($err -like '*INJECTED_PARTIAL_EXCLUDE_ABSENT*') "PW6: original exception must propagate, got '$err'"
-    Assert-PW ((Get-TreeSnapshot $project) -ceq $snapProj) 'PW6: partial absent exclude must be removed and files rolled back'
+    Assert-PW ($err -like '*INJECTED_PARTIAL_EXCLUDE_ABSENT*' -and $err -like '*Incomplete recovery*') "PW6: must preserve original error and report incomplete recovery, got '$err'"
+    Assert-PW ([IO.File]::ReadAllText((Join-Path $project '.git/info/exclude')) -ceq '# partial exclude') 'PW6: unowned exclude content must be preserved safely'
     Assert-PW ((Get-TreeSnapshot $stateDir) -ceq $snapState) 'PW6: lock must be removed'
 
-    # 7. Partial write to PRE-EXISTING .git/info/exclude
+    # 7. Partial write to PRE-EXISTING .git/info/exclude — unowned content preserved with recoverable backup reported
     Setup-ExistingV1
     Setup-GitExclude "# original exclude`nnode_modules/`n"
     Set-Content -LiteralPath $fileA -Value '# Skill A v2' -NoNewline
@@ -203,16 +204,20 @@ try {
     }
     $err = ''
     try { $null = Invoke-DevKitSync -ProjectDir $project -Manifest $manifest -StateDir $stateDir -DevKitRoot $devKit } catch { $err = $_.Exception.Message }
-    Assert-PW ($err -like '*INJECTED_PARTIAL_EXCLUDE_EXISTING*') "PW7: original exception must propagate, got '$err'"
-    Assert-PW ((Get-TreeSnapshot $project) -ceq $snapProj) 'PW7: pre-existing exclude and v1 files must be restored byte-for-byte'
+    Assert-PW ($err -like '*INJECTED_PARTIAL_EXCLUDE_EXISTING*' -and $err -like '*Incomplete recovery*' -and $err -like '*devkit-recovery-*') "PW7: must preserve original error, report incomplete recovery, and preserve backup, got '$err'"
+    Assert-PW ([IO.File]::ReadAllText((Join-Path $project '.git/info/exclude')) -ceq '# corrupted exclude') 'PW7: unowned exclude content must not be silently overwritten'
     Assert-PW ((Get-TreeSnapshot $stateDir) -ceq $snapState) 'PW7: pre-existing lock must be restored byte-for-byte'
+    if ($err -match '(C:\\[^\s;''"]*devkit-recovery-[a-f0-9]{32})') { Remove-Item -LiteralPath $Matches[1] -Recurse -Force -ErrorAction SilentlyContinue }
     Set-Content -LiteralPath $fileA -Value '# Skill A v1' -NoNewline
 
     # 8. Concurrent external modification during completed write rollback — must NOT clobber external edit and must diagnose incomplete recovery
     Reset-Dir $project; Reset-Dir $stateDir
     $module = Reload-Module
+    $realSkillA = Join-Path $project '.agents/skills/skill-a/SKILL.md'
     & $module {
+        param($TargetSkillA)
         $script:extCount = 0
+        $script:realSkillA = $TargetSkillA
         function script:Copy-Item {
             param($Path, $LiteralPath, $Destination, [switch]$Force, $ErrorAction)
             $script:extCount++
@@ -220,17 +225,16 @@ try {
                 Microsoft.PowerShell.Management\Copy-Item @PSBoundParameters
             }
             else {
-                # Simulate external edit to file 1 right before file 2 fails
-                $file1 = $Destination.Replace('skill-b', 'skill-a')
-                [IO.File]::WriteAllText($file1, 'EXTERNAL_CONCURRENT_EDIT', [Text.UTF8Encoding]::new($false))
+                # Simulate external edit to already-published file 1 right before file 2 fails
+                [IO.File]::WriteAllText($script:realSkillA, 'EXTERNAL_CONCURRENT_EDIT', [Text.UTF8Encoding]::new($false))
                 throw 'INJECTED_SECOND_FAILURE'
             }
         }
-    }
+    } $realSkillA
     $err = ''
     try { $null = Invoke-DevKitSync -ProjectDir $project -Manifest $manifest -StateDir $stateDir -DevKitRoot $devKit -NoGitExclude } catch { $err = $_.Exception.Message }
     Assert-PW ($err -like '*INJECTED_SECOND_FAILURE*' -and $err -like '*rollback*') "PW8: must preserve original error and report incomplete rollback, got '$err'"
-    Assert-PW ([IO.File]::ReadAllText((Join-Path $project '.agents/skills/skill-a/SKILL.md')) -ceq 'EXTERNAL_CONCURRENT_EDIT') 'PW8: concurrent external modification must be preserved'
+    Assert-PW ([IO.File]::ReadAllText($realSkillA) -ceq 'EXTERNAL_CONCURRENT_EDIT') 'PW8: concurrent external modification must be preserved'
 
     # 9. Legitimate sync still works cleanly after reloading module
     Reset-Dir $project; Reset-Dir $stateDir

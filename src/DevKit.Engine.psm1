@@ -2048,10 +2048,10 @@ function Test-DevKitThirdPartyLockProvenance {
 
     foreach ($prop in $LockSkill.files.PSObject.Properties) {
         $entryHash = if ($null -ne $prop.Value) { [string]$prop.Value.sha256 } else { "" }
-        if ([string]::IsNullOrWhiteSpace($entryHash)) {
+        if ([string]::IsNullOrEmpty($entryHash) -or $entryHash -cnotmatch '\A[0-9a-fA-F]{64}\z') {
             return [PSCustomObject]@{
                 Status      = "insufficient_evidence"
-                Description = "Lock entry for '$SkillName' is missing SHA-256 hash for one or more files"
+                Description = "Lock entry for '$SkillName' has a missing or invalid SHA-256 hash for one or more files"
             }
         }
     }
@@ -3150,26 +3150,36 @@ function Invoke-DevKitSync {
                 $guardAcquired = $true
             }
 
-            # Phase 3: Prepare rollback tracking (in-memory only)
+            # Phase 3: Prepare rollback tracking and controlled persistent recovery directory
             $canonProject = (Resolve-DevKitCanonicalPath -Path $ProjectDir).TrimEnd('\', '/')
             $canonProjWithSep = $canonProject + [System.IO.Path]::DirectorySeparatorChar
             $createdDirs = [System.Collections.Generic.List[string]]::new()
             $fileOps = [System.Collections.Generic.List[psobject]]::new()
+            $stagedTempFiles = [System.Collections.Generic.List[string]]::new()
+            $recoveryDir = $null
+            $backupIndex = 0
+            $keepRecoveryDir = $false
 
             $lockPath = Get-DevKitLockPath -ProjectDir $ProjectDir -ProfileName $activeProfile -StateDir $StateDir -DevKitRoot $DevKitRoot -StateScope $StateScope
             $lockExisted = Test-Path -LiteralPath $lockPath -PathType Leaf
             $lockParentDir = Split-Path -Parent $lockPath
             $lockParentExisted = if (-not [string]::IsNullOrWhiteSpace($lockParentDir)) { Test-Path -LiteralPath $lockParentDir -PathType Container } else { $true }
-            $lockBackupBytes = if ($lockExisted) { [System.IO.File]::ReadAllBytes($lockPath) } else { $null }
+            $lockPreHash = if ($lockExisted) { Get-DevKitSha256 -Path $lockPath } else { $null }
+            $lockBackupPath = $null
+            $lockPostHash = $null
+            $lockWritten = $false
             $lockAttempted = $false
 
             $excludePath = Join-Path $ProjectDir ".git\info\exclude"
             $excludeExisted = (-not $NoGitExclude) -and (Test-Path -LiteralPath $excludePath -PathType Leaf)
-            $excludeBackupBytes = if ($excludeExisted) { [System.IO.File]::ReadAllBytes($excludePath) } else { $null }
+            $excludePreHash = if ($excludeExisted) { Get-DevKitSha256 -Path $excludePath } else { $null }
+            $excludeBackupPath = $null
+            $excludePostHash = $null
+            $excludeWritten = $false
             $excludeAttempted = $false
 
             try {
-                # Phase 4: Revalidate and materialize planned files
+                # Phase 4: Stage content into isolated sibling temp files, verify integrity, then publish safely
                 foreach ($planItem in $writePlan) {
                     $targetFull = [System.IO.Path]::GetFullPath($planItem.TargetPath)
                     if (-not $targetFull.StartsWith($canonProjWithSep, [System.StringComparison]::OrdinalIgnoreCase)) {
@@ -3181,9 +3191,11 @@ function Invoke-DevKitSync {
                     if (-not (Test-Path -LiteralPath $planItem.SourcePath -PathType Leaf)) {
                         throw "Source file no longer available before write: '$($planItem.SourcePath)'."
                     }
+                    $expectedSourceHash = Get-DevKitSha256 -Path $planItem.SourcePath
 
                     $existed = Test-Path -LiteralPath $safeTarget -PathType Leaf
-                    $backupBytes = $null
+                    $preHash = $null
+                    $backupPath = $null
                     if ($planItem.Status -eq "missing") {
                         if (Test-Path -LiteralPath $safeTarget) {
                             throw "Target changed after planning: '$($planItem.Target)' now exists."
@@ -3197,7 +3209,14 @@ function Invoke-DevKitSync {
                         if ($currentHash -cne $planItem.TargetHash) {
                             throw "Target changed after planning: '$($planItem.Target)' was modified concurrently."
                         }
-                        $backupBytes = [System.IO.File]::ReadAllBytes($safeTarget)
+                        $preHash = $currentHash
+                        $backupIndex++
+                        if ($null -eq $recoveryDir) {
+                            $candidate = Join-Path ([System.IO.Path]::GetTempPath()) "devkit-recovery-$([Guid]::NewGuid().ToString('N'))"
+                            $recoveryDir = (New-Item -ItemType Directory -Path $candidate -ErrorAction Stop).FullName
+                        }
+                        $backupPath = Join-Path $recoveryDir ("{0:D3}-file.bak" -f $backupIndex)
+                        [System.IO.File]::Copy($safeTarget, $backupPath, $false)
                     }
 
                     # Create missing parent directories segment-by-segment so rollback only removes dirs we created
@@ -3217,24 +3236,60 @@ function Invoke-DevKitSync {
                         }
                     }
 
-                    # Record write intent BEFORE modifying target so partial writes and hash failures are always recovered
+                    # Stage into an isolated sibling temp file in the same directory/volume
+                    $stagePath = Join-Path $targetDir (".devkit-stage-$([Guid]::NewGuid().ToString('N')).tmp")
+                    $stagedTempFiles.Add($stagePath)
                     $fileOp = [PSCustomObject]@{
-                        TargetPath  = $safeTarget
-                        Existed     = $existed
-                        BackupBytes = $backupBytes
-                        PostHash    = $null
-                        State       = "writing"
+                        TargetPath = $safeTarget
+                        StagePath  = $stagePath
+                        Existed    = $existed
+                        PreHash    = $preHash
+                        BackupPath = $backupPath
+                        PostHash   = $null
+                        State      = "staging"
                     }
                     $fileOps.Add($fileOp)
 
-                    Copy-Item -LiteralPath $planItem.SourcePath -Destination $safeTarget -Force -ErrorAction Stop
+                    Copy-Item -LiteralPath $planItem.SourcePath -Destination $stagePath -Force -ErrorAction Stop
+                    $stagedHash = Get-DevKitSha256 -Path $stagePath
+                    if ($stagedHash -cne $expectedSourceHash) {
+                        throw "Staged content integrity check failed for '$($planItem.Target)'."
+                    }
+
+                    # Revalidate destination right before publishing
+                    if (-not $existed) {
+                        if (Test-Path -LiteralPath $safeTarget) {
+                            throw "Target changed after planning: '$($planItem.Target)' appeared before publication."
+                        }
+                        [System.IO.File]::Move($stagePath, $safeTarget)
+                    }
+                    else {
+                        $recheckHash = Get-DevKitSha256 -Path $safeTarget
+                        if ($recheckHash -cne $preHash) {
+                            throw "Target changed after planning: '$($planItem.Target)' was modified before publication."
+                        }
+                        [System.IO.File]::Replace($stagePath, $safeTarget, [NullString]::Value, $true)
+                    }
+                    [void]$stagedTempFiles.Remove($stagePath)
+
+                    $fileOp.State = "published"
                     $postHash = Get-DevKitSha256 -Path $safeTarget
                     $fileOp.PostHash = $postHash
                     $fileOp.State = "written"
                     $materializedCount++
                 }
 
-                # Phase 5: Persist lock last, then managed Git excludes
+                # Phase 5: Persist lock last, then managed Git excludes (backing up originals first)
+                if ($lockExisted) {
+                    $backupIndex++
+                    if ($null -eq $recoveryDir) {
+                        $candidate = Join-Path ([System.IO.Path]::GetTempPath()) "devkit-recovery-$([Guid]::NewGuid().ToString('N'))"
+                        $recoveryDir = (New-Item -ItemType Directory -Path $candidate -ErrorAction Stop).FullName
+                    }
+                    $lockBackupPath = Join-Path $recoveryDir ("{0:D3}-lock.bak" -f $backupIndex)
+                    [System.IO.File]::Copy($lockPath, $lockBackupPath, $false)
+                }
+
                 $newLock = [PSCustomObject]@{
                     lockfileVersion = "1.0.0"
                     generatedAt     = (Get-Date -Format "yyyy-MM-ddTHH:mm:ssZ")
@@ -3249,39 +3304,78 @@ function Invoke-DevKitSync {
                 }
                 $lockAttempted = $true
                 Save-DevKitLock -ProjectDir $ProjectDir -LockObject $newLock -ProfileName $activeProfile -StateDir $StateDir -DevKitRoot $DevKitRoot -StateScope $StateScope
+                $lockPostHash = if (Test-Path -LiteralPath $lockPath -PathType Leaf) { Get-DevKitSha256 -Path $lockPath } else { $null }
+                $lockWritten = $true
 
                 if (-not $NoGitExclude) {
+                    if ($excludeExisted) {
+                        $backupIndex++
+                        if ($null -eq $recoveryDir) {
+                            $candidate = Join-Path ([System.IO.Path]::GetTempPath()) "devkit-recovery-$([Guid]::NewGuid().ToString('N'))"
+                            $recoveryDir = (New-Item -ItemType Directory -Path $candidate -ErrorAction Stop).FullName
+                        }
+                        $excludeBackupPath = Join-Path $recoveryDir ("{0:D3}-exclude.bak" -f $backupIndex)
+                        [System.IO.File]::Copy($excludePath, $excludeBackupPath, $false)
+                    }
                     $excludePaths = Get-DevKitProfileExcludePaths -Manifest $Manifest -ProfileName $activeProfile -DevKitRoot $DevKitRoot
                     $excludeAttempted = $true
                     Set-DevKitGitExclude -ProjectDir $ProjectDir -ExcludePaths $excludePaths | Out-Null
+                    $excludePostHash = if (Test-Path -LiteralPath $excludePath -PathType Leaf) { Get-DevKitSha256 -Path $excludePath } else { $null }
+                    $excludeWritten = $true
                 }
             }
             catch {
                 $originalError = $_
                 $rollbackErrors = [System.Collections.Generic.List[string]]::new()
 
-                # Restore git exclude if write was attempted (covers partial writes before return)
-                if ($excludeAttempted) {
+                # Clean up any unpublished staging temp files
+                foreach ($tmp in $stagedTempFiles) {
                     try {
-                        if ($excludeExisted) {
-                            [System.IO.File]::WriteAllBytes($excludePath, $excludeBackupBytes)
+                        if (Test-Path -LiteralPath $tmp -PathType Leaf) {
+                            Remove-Item -LiteralPath $tmp -Force -ErrorAction Stop
                         }
-                        elseif (Test-Path -LiteralPath $excludePath -PathType Leaf) {
+                    }
+                    catch {
+                        $rollbackErrors.Add("Failed to remove staging temp file '$tmp': $($_.Exception.Message)")
+                    }
+                }
+
+                # Restore git exclude only when ownership of current bytes is proven
+                if ($excludeWritten) {
+                    try {
+                        $curExclHash = if (Test-Path -LiteralPath $excludePath -PathType Leaf) { Get-DevKitSha256 -Path $excludePath } else { $null }
+                        if ($null -ne $excludePostHash -and $curExclHash -cne $excludePostHash) {
+                            $rollbackErrors.Add("Skipping rollback of git exclude '$excludePath' due to external modification. Backup: '$excludeBackupPath'.")
+                        }
+                        elseif ($excludeExisted -and $excludeBackupPath -and (Test-Path -LiteralPath $excludeBackupPath -PathType Leaf)) {
+                            [System.IO.File]::Copy($excludeBackupPath, $excludePath, $true)
+                        }
+                        elseif (-not $excludeExisted -and (Test-Path -LiteralPath $excludePath -PathType Leaf)) {
                             Remove-Item -LiteralPath $excludePath -Force -ErrorAction Stop
                         }
                     }
                     catch {
-                        $rollbackErrors.Add("Failed to restore git exclude '$excludePath': $($_.Exception.Message)")
+                        $rollbackErrors.Add("Failed to restore git exclude '$excludePath' (backup: '$excludeBackupPath'): $($_.Exception.Message)")
+                    }
+                }
+                elseif ($excludeAttempted) {
+                    $curExclHash = if (Test-Path -LiteralPath $excludePath -PathType Leaf) { Get-DevKitSha256 -Path $excludePath } else { $null }
+                    if (($excludeExisted -and $curExclHash -cne $excludePreHash) -or (-not $excludeExisted -and $null -ne $curExclHash)) {
+                        $rollbackErrors.Add("Incomplete recovery for git exclude '$excludePath': content changed during interrupted write and ownership cannot be proven; external content preserved. Backup: '$excludeBackupPath'.")
                     }
                 }
 
-                # Restore lockfile if write was attempted (covers partial writes before return)
-                if ($lockAttempted) {
+                # Restore lockfile only when ownership of current bytes is proven
+                if ($lockWritten) {
                     try {
-                        if ($lockExisted) {
-                            [System.IO.File]::WriteAllBytes($lockPath, $lockBackupBytes)
+                        $curLockHash = if (Test-Path -LiteralPath $lockPath -PathType Leaf) { Get-DevKitSha256 -Path $lockPath } else { $null }
+                        if ($null -ne $lockPostHash -and $curLockHash -cne $lockPostHash) {
+                            $rollbackErrors.Add("Skipping rollback of lockfile '$lockPath' due to external modification. Backup: '$lockBackupPath'.")
                         }
-                        elseif (Test-Path -LiteralPath $lockPath -PathType Leaf) {
+                        elseif ($lockExisted -and $lockBackupPath -and (Test-Path -LiteralPath $lockBackupPath -PathType Leaf)) {
+                            [System.IO.File]::Copy($lockBackupPath, $lockPath, $true)
+                        }
+                        elseif (-not $lockExisted -and (Test-Path -LiteralPath $lockPath -PathType Leaf)) {
                             Remove-Item -LiteralPath $lockPath -Force -ErrorAction Stop
                             if (-not $lockParentExisted -and (Test-Path -LiteralPath $lockParentDir -PathType Container)) {
                                 if (@([System.IO.Directory]::EnumerateFileSystemEntries($lockParentDir)).Count -eq 0) {
@@ -3291,30 +3385,40 @@ function Invoke-DevKitSync {
                         }
                     }
                     catch {
-                        $rollbackErrors.Add("Failed to restore lockfile '$lockPath': $($_.Exception.Message)")
+                        $rollbackErrors.Add("Failed to restore lockfile '$lockPath' (backup: '$lockBackupPath'): $($_.Exception.Message)")
+                    }
+                }
+                elseif ($lockAttempted) {
+                    $curLockHash = if (Test-Path -LiteralPath $lockPath -PathType Leaf) { Get-DevKitSha256 -Path $lockPath } else { $null }
+                    if (($lockExisted -and $curLockHash -cne $lockPreHash) -or (-not $lockExisted -and $null -ne $curLockHash)) {
+                        $rollbackErrors.Add("Incomplete recovery for lockfile '$lockPath': content changed during interrupted write and ownership cannot be proven; external content preserved. Backup: '$lockBackupPath'.")
                     }
                 }
 
-                # Restore materialized or partially written files in reverse order without clobbering concurrent external edits
+                # Restore published files in reverse order only when ownership of current bytes is proven
                 for ($i = $fileOps.Count - 1; $i -ge 0; $i--) {
                     $op = $fileOps[$i]
+                    if ($op.State -eq "staging") {
+                        # Staging never touched the final destination; do not touch any external file that appeared there
+                        continue
+                    }
                     try {
                         if ($op.State -eq "written" -and (Test-Path -LiteralPath $op.TargetPath -PathType Leaf)) {
                             $currentHash = Get-DevKitSha256 -Path $op.TargetPath
                             if ($currentHash -cne $op.PostHash) {
-                                $rollbackErrors.Add("Skipping rollback of '$($op.TargetPath)' due to concurrent external modification.")
+                                $rollbackErrors.Add("Skipping rollback of '$($op.TargetPath)' due to concurrent external modification. Backup: '$($op.BackupPath)'.")
                                 continue
                             }
                         }
-                        if ($op.Existed) {
-                            [System.IO.File]::WriteAllBytes($op.TargetPath, $op.BackupBytes)
+                        if ($op.Existed -and $op.BackupPath -and (Test-Path -LiteralPath $op.BackupPath -PathType Leaf)) {
+                            [System.IO.File]::Copy($op.BackupPath, $op.TargetPath, $true)
                         }
-                        elseif (Test-Path -LiteralPath $op.TargetPath -PathType Leaf) {
+                        elseif (-not $op.Existed -and (Test-Path -LiteralPath $op.TargetPath -PathType Leaf)) {
                             Remove-Item -LiteralPath $op.TargetPath -Force -ErrorAction Stop
                         }
                     }
                     catch {
-                        $rollbackErrors.Add("Failed to roll back '$($op.TargetPath)': $($_.Exception.Message)")
+                        $rollbackErrors.Add("Failed to roll back '$($op.TargetPath)' (backup: '$($op.BackupPath)'): $($_.Exception.Message)")
                     }
                 }
 
@@ -3332,9 +3436,16 @@ function Invoke-DevKitSync {
                 }
 
                 if ($rollbackErrors.Count -gt 0) {
-                    throw "Sync failed ($($originalError.Exception.Message)) and rollback reported errors (state may be inconsistent): $($rollbackErrors -join '; ')"
+                    $keepRecoveryDir = $true
+                    $backupNote = if ($recoveryDir) { " Recoverable backups preserved at '$recoveryDir'." } else { "" }
+                    throw "Sync failed ($($originalError.Exception.Message)) and rollback reported errors (state may be inconsistent): $($rollbackErrors -join '; ').$backupNote Restore any listed .bak files manually after inspecting external modifications."
                 }
                 throw $originalError
+            }
+            finally {
+                if (-not $keepRecoveryDir -and $null -ne $recoveryDir -and (Test-Path -LiteralPath $recoveryDir -PathType Container)) {
+                    Remove-Item -LiteralPath $recoveryDir -Recurse -Force -ErrorAction SilentlyContinue
+                }
             }
         }
     }
