@@ -3158,7 +3158,7 @@ function Invoke-DevKitSync {
             $stagedTempFiles = [System.Collections.Generic.List[string]]::new()
             $recoveryDir = $null
             $backupIndex = 0
-            $keepRecoveryDir = $false
+            $keepRecoveryDir = $true
 
             $lockPath = Get-DevKitLockPath -ProjectDir $ProjectDir -ProfileName $activeProfile -StateDir $StateDir -DevKitRoot $DevKitRoot -StateScope $StateScope
             $lockExisted = Test-Path -LiteralPath $lockPath -PathType Leaf
@@ -3256,11 +3256,15 @@ function Invoke-DevKitSync {
                         throw "Staged content integrity check failed for '$($planItem.Target)'."
                     }
 
+                    # Record expected PostHash BEFORE publication so rollback protects against external edits even if post-publish hash fails
+                    $fileOp.PostHash = $stagedHash
+
                     # Revalidate destination right before publishing
                     if (-not $existed) {
                         if (Test-Path -LiteralPath $safeTarget) {
                             throw "Target changed after planning: '$($planItem.Target)' appeared before publication."
                         }
+                        $fileOp.State = "published"
                         [System.IO.File]::Move($stagePath, $safeTarget)
                     }
                     else {
@@ -3268,11 +3272,11 @@ function Invoke-DevKitSync {
                         if ($recheckHash -cne $preHash) {
                             throw "Target changed after planning: '$($planItem.Target)' was modified before publication."
                         }
+                        $fileOp.State = "published"
                         [System.IO.File]::Replace($stagePath, $safeTarget, [NullString]::Value, $true)
                     }
                     [void]$stagedTempFiles.Remove($stagePath)
 
-                    $fileOp.State = "published"
                     $postHash = Get-DevKitSha256 -Path $safeTarget
                     $fileOp.PostHash = $postHash
                     $fileOp.State = "written"
@@ -3323,6 +3327,7 @@ function Invoke-DevKitSync {
                     $excludePostHash = if (Test-Path -LiteralPath $excludePath -PathType Leaf) { Get-DevKitSha256 -Path $excludePath } else { $null }
                     $excludeWritten = $true
                 }
+                $keepRecoveryDir = $false
             }
             catch {
                 $originalError = $_
@@ -3359,9 +3364,14 @@ function Invoke-DevKitSync {
                     }
                 }
                 elseif ($excludeAttempted) {
-                    $curExclHash = if (Test-Path -LiteralPath $excludePath -PathType Leaf) { Get-DevKitSha256 -Path $excludePath } else { $null }
-                    if (($excludeExisted -and $curExclHash -cne $excludePreHash) -or (-not $excludeExisted -and $null -ne $curExclHash)) {
-                        $rollbackErrors.Add("Incomplete recovery for git exclude '$excludePath': content changed during interrupted write and ownership cannot be proven; external content preserved. Backup: '$excludeBackupPath'.")
+                    try {
+                        $curExclHash = if (Test-Path -LiteralPath $excludePath -PathType Leaf) { Get-DevKitSha256 -Path $excludePath } else { $null }
+                        if (($excludeExisted -and $curExclHash -cne $excludePreHash) -or (-not $excludeExisted -and $null -ne $curExclHash)) {
+                            $rollbackErrors.Add("Incomplete recovery for git exclude '$excludePath': content changed during interrupted write and ownership cannot be proven; external content preserved. Backup: '$excludeBackupPath'.")
+                        }
+                    }
+                    catch {
+                        $rollbackErrors.Add("Incomplete recovery for git exclude '$excludePath': failed to inspect current state (backup: '$excludeBackupPath'): $($_.Exception.Message)")
                     }
                 }
 
@@ -3389,9 +3399,14 @@ function Invoke-DevKitSync {
                     }
                 }
                 elseif ($lockAttempted) {
-                    $curLockHash = if (Test-Path -LiteralPath $lockPath -PathType Leaf) { Get-DevKitSha256 -Path $lockPath } else { $null }
-                    if (($lockExisted -and $curLockHash -cne $lockPreHash) -or (-not $lockExisted -and $null -ne $curLockHash)) {
-                        $rollbackErrors.Add("Incomplete recovery for lockfile '$lockPath': content changed during interrupted write and ownership cannot be proven; external content preserved. Backup: '$lockBackupPath'.")
+                    try {
+                        $curLockHash = if (Test-Path -LiteralPath $lockPath -PathType Leaf) { Get-DevKitSha256 -Path $lockPath } else { $null }
+                        if (($lockExisted -and $curLockHash -cne $lockPreHash) -or (-not $lockExisted -and $null -ne $curLockHash)) {
+                            $rollbackErrors.Add("Incomplete recovery for lockfile '$lockPath': content changed during interrupted write and ownership cannot be proven; external content preserved. Backup: '$lockBackupPath'.")
+                        }
+                    }
+                    catch {
+                        $rollbackErrors.Add("Incomplete recovery for lockfile '$lockPath': failed to inspect current state (backup: '$lockBackupPath'): $($_.Exception.Message)")
                     }
                 }
 
@@ -3403,7 +3418,7 @@ function Invoke-DevKitSync {
                         continue
                     }
                     try {
-                        if ($op.State -eq "written" -and (Test-Path -LiteralPath $op.TargetPath -PathType Leaf)) {
+                        if ($op.State -in @("published", "written") -and (Test-Path -LiteralPath $op.TargetPath -PathType Leaf)) {
                             $currentHash = Get-DevKitSha256 -Path $op.TargetPath
                             if ($currentHash -cne $op.PostHash) {
                                 $rollbackErrors.Add("Skipping rollback of '$($op.TargetPath)' due to concurrent external modification. Backup: '$($op.BackupPath)'.")
@@ -3440,6 +3455,7 @@ function Invoke-DevKitSync {
                     $backupNote = if ($recoveryDir) { " Recoverable backups preserved at '$recoveryDir'." } else { "" }
                     throw "Sync failed ($($originalError.Exception.Message)) and rollback reported errors (state may be inconsistent): $($rollbackErrors -join '; ').$backupNote Restore any listed .bak files manually after inspecting external modifications."
                 }
+                $keepRecoveryDir = $false
                 throw $originalError
             }
             finally {
